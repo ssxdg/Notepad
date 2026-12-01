@@ -199,7 +199,9 @@ function NotesPad({
   onAlert,
 }) {
   const activeNote = notepads.find(note => note.id === activeNotepadId) || notepads[0]
-  const [delta, setDelta] = useState(() => normalizeToDelta(activeNote?.content))
+  // 正文状态与记录 ID 绑定，切换标签的首帧就使用目标正文，不能把上一篇内容传给新编辑器。
+  const [editorState, setEditorState] = useState(() => ({ noteId: activeNote?.id, delta: normalizeToDelta(activeNote?.content) }))
+  const delta = editorState.noteId === activeNote?.id ? editorState.delta : normalizeToDelta(activeNote?.content)
   const [saved, setSaved] = useState(true)
   const [editingId, setEditingId] = useState(null)
   const [editingName, setEditingName] = useState('')
@@ -216,7 +218,6 @@ function NotesPad({
   const quillRef = useRef(null)
   const tableRangeRef = useRef(null)
   const renameInputRef = useRef(null)
-  const activeNoteIdRef = useRef(activeNote?.id)
   const dragIdRef = useRef(null)
   const editorWrapRef = useRef(null)
   const dismissedHintRef = useRef('')
@@ -236,8 +237,7 @@ function NotesPad({
       clearTimeout(timerRef.current)
       timerRef.current = null
     }
-    activeNoteIdRef.current = activeNote?.id
-    setDelta(normalizeToDelta(activeNote?.content))
+    setEditorState({ noteId: activeNote?.id, delta: normalizeToDelta(activeNote?.content) })
     setSaved(true)
     setMarkdownHint(null)
     setTablePicker(null)
@@ -282,11 +282,12 @@ function NotesPad({
   }, [flushPendingSave])
 
   const handleChange = useCallback((content, delta, source, editor) => {
-    if (!activeNoteIdRef.current) return
+    // Quill 初始化和受控回填也会触发 onChange，只有真实编辑才保存，避免切换时串写正文。
+    if (source !== 'user' || !activeNote?.id) return
     const currentDelta = editor.getContents()
-    setDelta(currentDelta)
-    scheduleSave(activeNoteIdRef.current, currentDelta)
-  }, [scheduleSave])
+    setEditorState({ noteId: activeNote.id, delta: currentDelta })
+    scheduleSave(activeNote.id, currentDelta)
+  }, [activeNote?.id, scheduleSave])
 
   const refreshMarkdownHint = useCallback(() => {
     const quill = quillRef.current?.getEditor?.()

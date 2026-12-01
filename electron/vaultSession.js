@@ -34,6 +34,8 @@ class VaultSession {
     this.failureCount = 0
     this.retryAt = 0
     this.idleTimer = null
+    // 会话边界发生变化后，旧解锁请求不得恢复已锁定或已替换的会话。
+    this.generation = 0
   }
 
   getStatus() {
@@ -67,11 +69,17 @@ class VaultSession {
       }
     }
 
+    const generation = this.generation
     let result
     try {
       result = await this.unlockHandler(password)
     } catch (error) {
       result = { success: false, error: error.message }
+    }
+
+    if (generation !== this.generation) {
+      if (this.state === 'locked') await this.lockHandler('stale-unlock')
+      return { success: false, cancelled: true, error: '密码库状态已变化，请重新解锁。' }
     }
 
     if (!result?.success || !result.data) {
@@ -89,12 +97,18 @@ class VaultSession {
       }
     }
 
+    if (this.state === 'unlocked') {
+      // 其他窗口重新验证主密码时保留当前会话与数据，避免使已经排队的编辑保存失效。
+      this.touch()
+      return { success: true, data: this.data }
+    }
     this.adoptData(result.data)
     return { success: true, data: this.data }
   }
 
   adoptData(data) {
     if (!data || typeof data !== 'object') throw new Error('不能用空数据解锁密码库会话。')
+    this.generation++
     this.state = 'unlocked'
     this.reason = null
     this.data = data
@@ -113,6 +127,7 @@ class VaultSession {
   async lock(reason = 'manual') {
     // 不自动锁定表示当前机器可信；系统锁屏不结束会话，手动锁定和退出仍生效。
     if (reason === 'system' && this.idleTimeoutMinutes === 0) return { success: true }
+    this.generation++
     this.clearIdleTimer()
     this.state = 'locked'
     this.reason = reason

@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import TitleBar from './components/TitleBar'
 import Sidebar from './components/Sidebar'
 import ContentArea from './components/ContentArea'
+import ClipboardHistory from './components/ClipboardHistory'
 import NotesPad from './components/NotesPad'
 import BottomBar from './components/BottomBar'
 import AppDialog from './components/AppDialog'
@@ -51,6 +52,7 @@ const createDefaultData = () => ({
 
 function App() {
   const {
+    isBrowser,
     status: vaultStatus,
     data: vaultData,
     inspect: inspectVault,
@@ -82,6 +84,7 @@ function App() {
     typeof window !== 'undefined' ? window.innerWidth <= SIDEBAR_AUTO_COLLAPSE_WIDTH : false
   ))
   const saveTimerRef = useRef(null)
+  const browserSavePendingRef = useRef(false)
   const latestDataRef = useRef(null)
   const savedDataRef = useRef(null)
   const saveChainRef = useRef(Promise.resolve())
@@ -133,6 +136,7 @@ function App() {
       setGitSyncFeedback(null)
       latestDataRef.current = null
       savedDataRef.current = null
+      browserSavePendingRef.current = false
       setData(null)
       setActiveTabId(null)
       return
@@ -147,6 +151,7 @@ function App() {
       loaded.activeNotepadId = loaded.notepads[0].id
     }
     dataWriteProtectedRef.current = false
+    browserSavePendingRef.current = false
     latestDataRef.current = loaded
     savedDataRef.current = vaultData
     setData(loaded)
@@ -204,6 +209,7 @@ function App() {
       // 旧 preload 只转发首参数，因此在首参数内也携带基线；归一化保存时不会写入该传输字段。
       const result = await window.electronAPI.writeVaultData({ ...targetData, __saveBase: savedDataRef.current }, savedDataRef.current)
       if (result?.success && epoch === vaultEpochRef.current) {
+        if (latestDataRef.current === targetData) browserSavePendingRef.current = false
         // 仍在编辑时保留后续输入；下一次保存基于本次提交的界面快照继续合并。
         savedDataRef.current = targetData
         if (latestDataRef.current === targetData && result.data) {
@@ -242,6 +248,7 @@ function App() {
 
   const scheduleSave = useCallback((newData) => {
     latestDataRef.current = newData
+    browserSavePendingRef.current = true
     if (dataWriteProtectedRef.current) {
       // 保护模式下仍允许用户查看界面，但不写入磁盘，避免破坏可人工恢复的原始数据文件。
       showStatus('数据读取失败，已暂停自动保存')
@@ -255,6 +262,19 @@ function App() {
       }
     }, 1000)
   }, [showStatus, writeDataNow])
+
+  useEffect(() => {
+    if (!isBrowser) return undefined
+    // 浏览器关闭或刷新不会收到 Electron 的退出通知，尚未落盘时提示用户并立即提交保存。
+    const handleBeforeUnload = event => {
+      if (!browserSavePendingRef.current) return
+      event.preventDefault()
+      event.returnValue = ''
+      void flushScheduledSave()
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [flushScheduledSave, isBrowser])
 
   const updateData = useCallback((newData) => {
     if (gitSyncInFlightRef.current) return
@@ -328,7 +348,7 @@ function App() {
   const handleWindowClose = useCallback(async () => {
     // 标题栏关闭和 ESC 都会隐藏到托盘；隐藏前先写入待保存数据，避免窗口隐藏后用户误以为内容已经保存。
     await flushScheduledSave()
-    window.electronAPI?.close()
+    window.electronAPI?.close?.()
   }, [flushScheduledSave])
 
   useEffect(() => {
@@ -865,6 +885,10 @@ function App() {
   ], [customThemes])
 
   const handleIconChange = async (nextIconId) => {
+    if (isBrowser) {
+      setIconId(nextIconId)
+      return
+    }
     try {
       const result = await window.electronAPI?.setAppIcon?.(nextIconId)
       if (result?.success) setIconId(result.iconId)
@@ -875,6 +899,17 @@ function App() {
   }
 
   const selectedIcon = APP_ICON_OPTIONS.find(option => option.value === iconId)?.image || iconFour
+
+  useEffect(() => {
+    if (!data || isBrowser || !window.electronAPI?.clipboardHistoryAction) return
+    const custom = customThemes.find(item => item.id === getCustomThemeId(data.theme))
+    // 独立快捷窗口不挂载 App，通过主进程同步当前内置或自定义主题。
+    window.electronAPI.clipboardHistoryAction('appearance', {
+      theme: custom ? 'custom' : (data.theme || 'secure'), variables: custom?.variables,
+    }).then(result => {
+      if (result?.success === false) showStatus(result.error || '同步剪贴板主题失败')
+    }).catch(error => showStatus(`同步剪贴板主题失败：${error.message}`))
+  }, [data?.theme, customThemes, isBrowser, showStatus])
 
   if (vaultStatus.state !== 'unlocked') {
     return (
@@ -905,8 +940,9 @@ function App() {
   const customThemeVariables = activeCustomTheme?.variables
 
   return (
-    <div className="app" data-theme={rootTheme} style={customThemeVariables}>
+    <div className="app" data-theme={rootTheme} data-browser={isBrowser ? 'true' : undefined} style={customThemeVariables}>
       <TitleBar
+        isBrowser={isBrowser}
         appIcon={selectedIcon}
         iconId={iconId}
         iconOptions={APP_ICON_OPTIONS}
@@ -931,13 +967,16 @@ function App() {
           onToggleCollapse={toggleSidebarCollapsed}
           onTabSelect={selectTab}
           onNotesSelect={selectNotes}
+          onClipboardSelect={() => setActiveSection('clipboard')}
           onTabAdd={addTab}
           onTabDelete={deleteTab}
           onTabRename={renameTab}
           onTabReorder={reorderTabs}
           onConfirm={showConfirm}
         />
-        {activeSection === 'notes' ? (
+        {activeSection === 'clipboard' ? (
+          <ClipboardHistory showStatus={showStatus} />
+        ) : activeSection === 'notes' ? (
           <NotesPad
             notepads={data.notepads || []}
             activeNotepadId={data.activeNotepadId}
@@ -970,6 +1009,7 @@ function App() {
         )}
       </div>
       <BottomBar
+        isBrowser={isBrowser}
         statusMsg={statusMsg}
         onExport={handleExport}
         onImport={requestImport}

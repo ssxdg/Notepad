@@ -29,6 +29,31 @@ if (args.Length == 1 && args[0] == "desktop-inspect")
     return;
 }
 
+if (args.Length == 1 && args[0] == "clipboard-capture-target")
+{
+    var result = new CredentialFiller(new ForegroundWindowInspector()).CaptureClipboardTarget();
+    Console.Write(JsonSerializer.Serialize(result, jsonOptions));
+    return;
+}
+
+if (args.Length == 1 && (args[0] == "clipboard-paste" || args[0] == "clipboard-restore-target"))
+{
+    AutomationResult result;
+    try
+    {
+        var target = JsonSerializer.Deserialize<ClipboardPasteTarget>(await Console.In.ReadToEndAsync(), jsonOptions)
+            ?? throw new InvalidDataException("Clipboard target is empty.");
+        var filler = new CredentialFiller(new ForegroundWindowInspector());
+        result = args[0] == "clipboard-paste" ? filler.PasteClipboard(target) : filler.RestoreClipboardTarget(target);
+    }
+    catch
+    {
+        result = new(false, "clipboard-paste-failed");
+    }
+    Console.Write(JsonSerializer.Serialize(result, jsonOptions));
+    return;
+}
+
 if (args.Length == 1 && args[0] == "desktop-fill")
 {
     AutomationResult result;

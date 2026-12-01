@@ -8,6 +8,7 @@ function Sidebar({
   onToggleCollapse,
   onTabSelect,
   onNotesSelect,
+  onClipboardSelect,
   onTabAdd,
   onTabDelete,
   onTabRename,
@@ -126,6 +127,14 @@ function Sidebar({
             >
               <span className="tab-name">记事本</span>
             </div>
+            <button
+              type="button"
+              className={`sidebar-tab sidebar-clipboard-btn${activeSection === 'clipboard' ? ' active' : ''}`}
+              onClick={onClipboardSelect}
+              aria-current={activeSection === 'clipboard' ? 'page' : undefined}
+            >
+              <span className="tab-name">剪贴板</span>
+            </button>
             <div className="sidebar-divider" />
             {tabs.map((tab, index) => (
               <div

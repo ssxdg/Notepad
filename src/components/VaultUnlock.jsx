@@ -57,8 +57,8 @@ function VaultUnlock({ appIcon, status, onUnlock, onCreate, onMigrate, onRetry }
   return (
     <div className="vault-gate">
       <div className="vault-window-actions">
-        <button type="button" onClick={() => window.electronAPI?.minimize()} title="最小化">─</button>
-        <button type="button" onClick={() => window.electronAPI?.close()} title="关闭">✕</button>
+        <button type="button" disabled={Boolean(window.electronAPI?.isBrowser)} onClick={() => window.electronAPI?.minimize?.()} title="最小化">─</button>
+        <button type="button" disabled={Boolean(window.electronAPI?.isBrowser)} onClick={() => window.electronAPI?.close?.()} title="关闭">✕</button>
       </div>
       <form className="vault-unlock-card" onSubmit={handleSubmit}>
         <img src={appIcon} className="vault-unlock-icon" alt="" />

@@ -4,6 +4,7 @@ import fullscreenIcon from '../images/全屏.png'
 const IDLE_TIMEOUT_PRESETS = [5, 15, 30, 60]
 
 function TitleBar({
+  isBrowser = false,
   appIcon,
   iconId = 4,
   iconOptions = [],
@@ -37,6 +38,7 @@ function TitleBar({
 
   // 同步窗口状态
   useEffect(() => {
+    if (isBrowser) return undefined
     const updateWindowState = async () => {
       if (window.electronAPI?.getWindowState) {
         try {
@@ -54,7 +56,7 @@ function TitleBar({
     // 定期同步状态
     const interval = setInterval(updateWindowState, 500)
     return () => clearInterval(interval)
-  }, [])
+  }, [isBrowser])
 
   const handleMinimize = () => window.electronAPI?.minimize()
 
@@ -154,7 +156,7 @@ function TitleBar({
             </div>
           )}
         </div>
-        <span className="titlebar-title">密码保险箱 v{__APP_VERSION__}</span>
+        <span className="titlebar-title">密码保险箱 v{__APP_VERSION__}{isBrowser ? ' · 浏览器连接' : ''}</span>
       </div>
       <div className="titlebar-controls">
         <select
@@ -204,7 +206,8 @@ function TitleBar({
         <button
           className="titlebar-btn"
           onClick={onImportTheme}
-          title="导入主题文件"
+          disabled={isBrowser}
+          title={isBrowser ? '导入主题仅在桌面应用中可用' : '导入主题文件'}
         >
           🎨
         </button>
@@ -221,24 +224,26 @@ function TitleBar({
         <button
           className={`titlebar-btn${isAlwaysOnTop ? ' active' : ''}`}
           onClick={handleToggleTop}
-          title={isAlwaysOnTop ? '取消置顶' : '置顶'}
+          disabled={isBrowser}
+          title={isBrowser ? '置顶仅在桌面应用中可用' : isAlwaysOnTop ? '取消置顶' : '置顶'}
         >
          📌
         </button>
-        <button className="titlebar-btn" onClick={handleMinimize} title="最小化">
+        <button className="titlebar-btn" onClick={handleMinimize} disabled={isBrowser} title={isBrowser ? '最小化仅在桌面应用中可用' : '最小化'}>
           ─
         </button>
         <button 
           className="titlebar-btn" 
           onClick={handleToggleMax} 
+          disabled={isBrowser}
           title={
-            isFullScreen ? '退出全屏' : 
+            isBrowser ? '最大化仅在桌面应用中可用' : isFullScreen ? '退出全屏' :
             isMaximized ? '还原' : '最大化'
           }
         >
           {isFullScreen ? '🗖' : isMaximized ? '🗗' : '🗖'}
         </button>
-        <button className="titlebar-btn close-btn" onClick={handleClose} title="关闭">
+        <button className="titlebar-btn close-btn" onClick={handleClose} disabled={isBrowser} title={isBrowser ? '请通过浏览器标签页关闭' : '关闭'}>
           ✕
         </button>
       </div>

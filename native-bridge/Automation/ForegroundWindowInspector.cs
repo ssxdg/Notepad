@@ -12,7 +12,11 @@ public sealed class ForegroundWindowInspector
 
     public (AppIdentity? Identity, string Code) Inspect()
     {
-        var windowHandle = GetForegroundWindow();
+        return InspectWindow(GetForegroundWindow());
+    }
+
+    public (AppIdentity? Identity, string Code) InspectWindow(IntPtr windowHandle)
+    {
         if (windowHandle == IntPtr.Zero) return (null, "no-foreground-window");
 
         _ = GetWindowThreadProcessId(windowHandle, out var processId);

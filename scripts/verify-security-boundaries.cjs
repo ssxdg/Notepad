@@ -21,7 +21,69 @@ function request(action, overrides = {}) {
   return { requestId: 'security-request', action, origin: 'https://example.com', ...overrides }
 }
 
+async function verifyBrowserBridge() {
+  const { createBrowserBridge } = require('../electron/browserBridge')
+  let unlocked = false
+  let writes = 0
+  const bridge = createBrowserBridge({
+    getStatus: () => ({ state: unlocked ? 'unlocked' : 'locked', idleTimeoutMinutes: 15 }),
+    handlers: {
+      inspectVault: async () => ({ state: 'locked' }),
+      unlockVault: async password => {
+        if (password !== 'browser-test-password') return { success: false, error: '密码错误' }
+        unlocked = true
+        return { success: true, data: DATA }
+      },
+      writeVaultData: async () => { writes++; return { success: true } },
+      lockVault: async () => { unlocked = false; return { success: true } },
+    },
+  })
+  const port = await bridge.start(0)
+  const endpoint = `http://127.0.0.1:${port}/api/vault`
+  const call = (method, args = [], token = '', headers = {}) => fetch(endpoint, {
+    method: 'POST',
+    headers: { Origin: 'http://localhost:7331', 'Content-Type': 'application/json', Authorization: `Bearer ${token}`, ...headers },
+    body: JSON.stringify({ method, args }),
+  })
+  try {
+    const hostile = await call('unlockVault', ['browser-test-password'], '', { Origin: 'https://evil.example' })
+    assert.strictEqual(hostile.status, 403)
+    assert.strictEqual(JSON.stringify(await hostile.json()).includes(SECRET), false)
+    assert.strictEqual((await call('inspectVault', [], '', { Origin: '' })).status, 403)
+    const rebindingStatus = await new Promise((resolve, reject) => {
+      const request = require('http').request(endpoint, {
+        method: 'POST', headers: { Host: `evil.example:${port}`, Origin: 'http://localhost:7331', 'Content-Type': 'application/json' },
+      }, response => { response.resume(); response.on('end', () => resolve(response.statusCode)) })
+      request.on('error', reject)
+      request.end(JSON.stringify({ method: 'inspectVault' }))
+    })
+    assert.strictEqual(rebindingStatus, 403)
+    assert.strictEqual((await call('inspectVault', [], '', { 'Content-Type': 'text/plain' })).status, 415)
+    const inspection = await call('inspectVault').then(response => response.json())
+    assert.strictEqual(inspection.state, 'locked')
+    assert.strictEqual(JSON.stringify(inspection).includes(SECRET), false)
+    assert.strictEqual((await call('writeVaultData').then(response => response.json())).code, 'LOCKED')
+    assert.strictEqual(writes, 0)
+    assert.strictEqual((await call('unlockVault', ['wrong']).then(response => response.json())).success, false)
+    const authenticated = await call('unlockVault', ['browser-test-password']).then(response => response.json())
+    assert.strictEqual(authenticated.data.tabs[0].accounts[0].password, SECRET)
+    assert.ok(authenticated.sessionToken)
+    assert.strictEqual((await call('writeVaultData', [], 'forged').then(response => response.json())).code, 'LOCKED')
+    assert.strictEqual((await call('writeVaultData', [], authenticated.sessionToken).then(response => response.json())).success, true)
+    assert.strictEqual(writes, 1)
+    assert.strictEqual((await call('openUrl', [], authenticated.sessionToken)).status, 400)
+    const response = await call('getStatus', [], authenticated.sessionToken)
+    assert.strictEqual(response.headers.get('cache-control'), 'no-store')
+    assert.strictEqual(response.headers.get('access-control-allow-origin'), 'http://localhost:7331')
+    assert.strictEqual((await response.json()).state, 'unlocked')
+    bridge.revokeSessions()
+    assert.strictEqual((await call('getStatus', [], authenticated.sessionToken).then(response => response.json())).state, 'locked')
+    assert.strictEqual((await call('writeVaultData', [], authenticated.sessionToken).then(response => response.json())).code, 'LOCKED')
+  } finally { await bridge.stop() }
+}
+
 async function main() {
+  await verifyBrowserBridge()
   const locked = createBridgeServer({
     userSid: 'S-1-5-21-security',
     isUnlocked: () => false,

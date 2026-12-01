@@ -28,6 +28,35 @@ function createClock() {
 }
 
 async function main() {
+  // 解锁进行中锁定时，迟到结果不能恢复会话，也不能留下文件管理器的活动密码。
+  let finishUnlock
+  let cleanupCalls = 0
+  const interrupted = new VaultSession({
+    unlock: () => new Promise(resolve => { finishUnlock = resolve }),
+    lock: () => { cleanupCalls++; return { success: true } },
+  })
+  try {
+    const pending = interrupted.unlock('correct-password')
+    await interrupted.lock('manual')
+    finishUnlock({ success: true, data: { secret: 'late-result' } })
+    assert.strictEqual((await pending).success, false)
+    assert.strictEqual(interrupted.getStatus().state, 'locked')
+    assert.strictEqual(interrupted.getData(), null)
+    assert.strictEqual(cleanupCalls, 2)
+  } finally { await interrupted.lock('test-cleanup') }
+
+  const reauthenticated = new VaultSession({
+    unlock: async () => ({ success: true, data: { value: 'disk-snapshot' } }),
+    lock: async () => ({ success: true }),
+    idleTimeoutMinutes: 0,
+  })
+  await reauthenticated.unlock('correct-password')
+  reauthenticated.replaceData({ value: 'current-session' })
+  const generation = reauthenticated.generation
+  assert.deepStrictEqual((await reauthenticated.unlock('correct-password')).data, { value: 'current-session' })
+  assert.strictEqual(reauthenticated.generation, generation, '验证同一会话不应取消其他窗口排队的保存')
+  await reauthenticated.lock('test-cleanup')
+
   const clock = createClock()
   const lockReasons = []
   const stateChanges = []

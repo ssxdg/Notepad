@@ -1,17 +1,19 @@
 const { app, BrowserWindow, ipcMain, shell, Tray, Menu, nativeImage, dialog, powerMonitor, clipboard, globalShortcut, safeStorage } = require('electron')
 const { spawn } = require('child_process')
 const path = require('path')
+const fs = require('fs')
 const fileManager = require('./fileManager')
 const themeManager = require('./themeManager')
 const windowStateManager = require('./windowStateManager')
 const { VaultSession } = require('./vaultSession')
-const { createClipboardManager } = require('./clipboardManager')
+const { createClipboardManager, DEFAULT_HISTORY_SHORTCUT } = require('./clipboardManager')
 const { normalizeWebsiteOrigin, normalizeExecutablePath, findCredentialsForApp, findMatchingAppTarget } = require('./credentialMatcher')
 const { createBridgeServer, getCurrentUserSid, writeBridgeConfig } = require('./bridgeServer')
 const { createNativeHostManager } = require('./nativeHostManager')
 const { createAppSettingsManager } = require('./appSettingsManager')
 const { createGitSyncManager } = require('./gitSyncManager')
 const { mergeVaultWriteData, getWriteSnapshots } = require('./vaultMerge')
+const { createBrowserBridge } = require('./browserBridge')
 
 const isDev = !app.isPackaged
 // 用户主动开启置顶时使用 Electron 支持的高层级，兼容部分 Windows 环境默认 floating 层级不稳定的问题。
@@ -34,25 +36,66 @@ let quitFallbackTimer = null
 let saveMainWindowSize = () => {}
 let vaultSession
 let clipboardManager
+let clipboardWindow
+let clipboardPollTimer
+let clipboardTarget = null
+let clipboardOpening = false
+let clipboardPasting = false
+let clipboardShortcut = ''
+let clipboardError = ''
+let clipboardAppearance = { theme: 'secure', variables: null }
+let clipboardTargetTimer = null
+let clipboardTargetCapture = null
+let clipboardPickerGeneration = 0
+let clipboardEscapeRegistered = false
 let bridgeServer
+let browserBridge
+const browserVaultHandlers = {}
+// 同一处理函数同时供 IPC 与开发浏览器使用，继续复用原有校验、加密写入和并发保护。
+function registerVaultHandler(method, channel, handler) {
+  ipcMain.handle(channel, handler)
+  browserVaultHandlers[method] = (...args) => handler(null, ...args)
+}
 let nativeHostManager
 let appSettingsManager
 // 普通写入串行执行；同步预览至确认期间暂停编辑器和插件写入。
 let vaultMutationTail = Promise.resolve()
 let gitSyncBusy = false
 let gitOperationRunning = false
-function queueVaultMutation(action) {
+function queueVaultMutation(action, requireUnlocked = true) {
   if (gitSyncBusy) return Promise.resolve({ success: false, error: '正在同步或处理冲突，请完成后重试。' })
+  const generation = vaultSession?.generation
   const task = vaultMutationTail.then(async () => {
-    await vaultSession.requireData()
+    // 入队后可能发生手动或系统锁定，旧队列不能重新解锁或写入下一次会话。
+    if (generation !== vaultSession.generation) return { success: false, cancelled: true, error: '密码库状态已变化，请重试。' }
+    if (requireUnlocked) await vaultSession.requireData()
     return await action()
   }).catch(error => ({ success: false, error: error.message }))
   vaultMutationTail = task.then(() => {})
   return task
 }
+
+function queueVaultSetup(operation, password) {
+  return queueVaultMutation(async () => {
+    const generation = vaultSession.generation
+    const result = await operation(password)
+    if (!result.success) return result
+    if (generation !== vaultSession.generation) {
+      if (vaultSession.getStatus().state === 'locked') await fileManager.lockVault()
+      return { success: false, cancelled: true, error: '密码库状态已变化，请重新解锁。' }
+    }
+    vaultSession.adoptData(result.data)
+    return result
+  }, false)
+}
 let gitSyncManager
 
-function getBridgeExecutablePath() {
+function getBridgeExecutablePath(command = '') {
+  // 剪贴板原生能力在开发态使用本地校验生成的桥接程序，避免继续调用旧 publish 产物。
+  if (isDev && command.startsWith('clipboard-')) {
+    const debugBridge = path.join(__dirname, '../native-bridge/bin/Debug/net8.0-windows/SafeVault.Bridge.exe')
+    if (fs.existsSync(debugBridge)) return debugBridge
+  }
   return isDev
     ? path.join(__dirname, '../native-bridge/publish/SafeVault.Bridge.exe')
     : path.join(process.resourcesPath, 'native-bridge/SafeVault.Bridge.exe')
@@ -60,9 +103,13 @@ function getBridgeExecutablePath() {
 
 function runBridgeCommand(command, payload, timeoutMs = 5_000) {
   return new Promise(resolve => {
-    const child = spawn(getBridgeExecutablePath(), [command], {
+    const executable = getBridgeExecutablePath(command)
+    const localSdk = path.join(__dirname, '../tools/dotnet-sdk')
+    const child = spawn(executable, [command], {
       stdio: ['pipe', 'pipe', 'ignore'],
       windowsHide: true,
+      env: isDev && command.startsWith('clipboard-') && fs.existsSync(localSdk)
+        ? { ...process.env, DOTNET_ROOT: localSdk, DOTNET_ROOT_X64: localSdk } : process.env,
     })
     let output = ''
     let settled = false
@@ -95,6 +142,186 @@ function runBridgeCommand(command, payload, timeoutMs = 5_000) {
     })
     child.stdin.end(payload === undefined ? '' : JSON.stringify(payload))
   })
+}
+
+function getClipboardSnapshot() {
+  const snapshot = clipboardManager.getHistory()
+  return { success: true, ...snapshot,
+    // 原图仅供主进程恢复剪贴板，列表只传缩略图，避免每次更新跨进程传输全部原图。
+    items: snapshot.items.map(({ imageData, ...item }) => item),
+    appearance: clipboardAppearance, shortcutRegistered: Boolean(clipboardShortcut), error: snapshot.error || clipboardError }
+}
+
+function broadcastClipboardHistory() {
+  if (vaultSession?.getStatus().state !== 'unlocked') return
+  for (const window of [mainWindow, clipboardWindow]) {
+    if (window && !window.isDestroyed()) window.webContents.send('clipboard-history-changed', getClipboardSnapshot())
+  }
+}
+
+function registerClipboardShortcut(shortcut, persist = true) {
+  if (typeof shortcut === 'string') {
+    // 统一 Ctrl/Control 等别名，避免用户重新录入当前组合时误报被本应用占用。
+    shortcut = shortcut.replace(/CommandOrControl/gi, process.platform === 'darwin' ? 'Command' : 'Control')
+      .replace(/\bCtrl\b/gi, 'Control').replace(/\bMeta\b/gi, 'Super')
+  }
+  // 只接受带修饰键的组合，避免全局注册普通字母后影响日常打字。
+  if (typeof shortcut !== 'string' || shortcut.length > 100
+    || !/^(?:(?:CommandOrControl|Control|Ctrl|Alt|Shift|Super|Meta|Command)\+)+(?:[A-Z0-9]|F(?:[1-9]|1[0-9]|2[0-4])|Space|Enter|Insert|Home|End|PageUp|PageDown)$/i.test(shortcut)
+    || !/(?:CommandOrControl|Control|Ctrl|Alt|Super|Meta|Command)\+/i.test(shortcut)) {
+    return { success: false, error: '请使用 Ctrl、Alt 或 Win 加字母、数字、功能键的组合。' }
+  }
+  if (shortcut === clipboardShortcut) {
+    try {
+      if (persist) clipboardManager.setShortcut(shortcut)
+      return getClipboardSnapshot()
+    } catch (error) {
+      return { success: false, error: error.message }
+    }
+  }
+  try {
+    // 先注册新组合，成功并保存后再释放旧组合；失败时旧快捷键继续可用。
+    if (!globalShortcut.register(shortcut, () => void openClipboardPicker())) {
+      return { success: false, error: '该快捷键已被系统或其他应用占用，请换一个组合。' }
+    }
+    if (persist) clipboardManager.setShortcut(shortcut)
+  } catch (error) {
+    if (globalShortcut.isRegistered(shortcut)) globalShortcut.unregister(shortcut)
+    return { success: false, error: `无法设置快捷键：${error.message}` }
+  }
+  if (clipboardShortcut) globalShortcut.unregister(clipboardShortcut)
+  clipboardShortcut = shortcut
+  broadcastClipboardHistory()
+  return getClipboardSnapshot()
+}
+
+function stopClipboardTargetTracking() {
+  clearInterval(clipboardTargetTimer)
+  clipboardTargetTimer = null
+  if (clipboardEscapeRegistered) globalShortcut.unregister('Escape')
+  clipboardEscapeRegistered = false
+}
+
+async function refreshClipboardTarget() {
+  if (!clipboardWindow || clipboardWindow.isDestroyed() || !clipboardWindow.isVisible() || clipboardWindow.isFocused()) return
+  if (clipboardTargetCapture) return await clipboardTargetCapture
+  const generation = clipboardPickerGeneration
+  clipboardTargetCapture = (async () => {
+    const result = await runBridgeCommand('clipboard-capture-target', undefined, 1800)
+    const handle = clipboardWindow?.getNativeWindowHandle()
+    const pickerHandle = handle ? (handle.length === 8 ? Number(handle.readBigUInt64LE()) : handle.readUInt32LE()) : 0
+    // 浏览器获得焦点后持续更新目标；迟到响应和选择器自身不能覆盖真实输入位置。
+    if (generation === clipboardPickerGeneration && clipboardWindow?.isVisible() && vaultSession.getStatus().state === 'unlocked'
+      && result.pasteTarget?.identity.windowHandle !== pickerHandle && result.pasteTarget) {
+      clipboardTarget = result.pasteTarget
+    }
+  })().finally(() => { clipboardTargetCapture = null })
+  return await clipboardTargetCapture
+}
+
+async function closeClipboardPicker() {
+  const target = clipboardTarget
+  clipboardPickerGeneration++
+  clipboardTarget = null
+  stopClipboardTargetTracking()
+  clipboardWindow?.hide()
+  if (target) await runBridgeCommand('clipboard-restore-target', target, 2500)
+  return { success: true }
+}
+
+async function openClipboardPicker() {
+  if (clipboardOpening || clipboardPasting) return { success: false, error: '正在打开剪贴板，请稍候。' }
+  if (clipboardWindow && !clipboardWindow.isDestroyed() && clipboardWindow.isVisible()) {
+    await refreshClipboardTarget()
+    clipboardWindow.setFocusable(true)
+    clipboardWindow.setAlwaysOnTop(true, TOPMOST_WINDOW_LEVEL)
+    clipboardWindow.focus()
+    return { success: true }
+  }
+  if (vaultSession?.getStatus().state !== 'unlocked') {
+    showMainWindow()
+    return { success: false, error: '请先解锁密码库，再查看剪贴板历史。' }
+  }
+  clipboardOpening = true
+  const generation = ++clipboardPickerGeneration
+  try {
+    // 弹窗显示前读取原前台窗口，避免把选择器自身当作粘贴目标。
+    const inspected = await runBridgeCommand('clipboard-capture-target', undefined, 2500)
+    clipboardTarget = inspected.pasteTarget || null
+    if (generation !== clipboardPickerGeneration || vaultSession.getStatus().state !== 'unlocked') return { success: false, cancelled: true }
+    if (!clipboardWindow || clipboardWindow.isDestroyed()) {
+      clipboardWindow = new BrowserWindow({
+        width: 560, height: 680, minWidth: 420, minHeight: 480, show: false, frame: false, alwaysOnTop: true, skipTaskbar: true,
+        title: '剪贴板历史', autoHideMenuBar: true,
+        backgroundColor: clipboardAppearance.variables?.['--app-bg'] || (clipboardAppearance.theme === 'compact' ? '#F6F0E5' : '#071623'),
+        webPreferences: { preload: path.join(__dirname, 'preload.js'), contextIsolation: true, nodeIntegration: false, spellcheck: false },
+      })
+      clipboardWindow.on('close', event => {
+        if (!forceQuit) { event.preventDefault(); void closeClipboardPicker() }
+      })
+      clipboardWindow.webContents.on('before-input-event', (event, input) => {
+        // 在 Ant Design 搜索框处理按键之前响应 Esc，输入框清空或事件拦截都不会阻止关闭。
+        if (input.type === 'keyDown' && input.key === 'Escape') { event.preventDefault(); void closeClipboardPicker() }
+      })
+      clipboardWindow.on('show', () => {
+        clipboardWindow.setAlwaysOnTop(true, TOPMOST_WINDOW_LEVEL)
+        stopClipboardTargetTracking()
+        clipboardTargetTimer = setInterval(() => { void refreshClipboardTarget() }, 180)
+        // 用户点击浏览器后键盘焦点在浏览器，临时 Esc 仍可关闭置顶面板，隐藏后立即释放。
+        clipboardEscapeRegistered = globalShortcut.register('Escape', () => { void closeClipboardPicker() })
+      })
+      clipboardWindow.on('hide', stopClipboardTargetTracking)
+      clipboardWindow.on('blur', () => {
+        if (!clipboardWindow.isVisible()) return
+        // 非激活窗口可响应列表点击，避免再次抢走用户刚选定的浏览器输入框焦点。
+        clipboardWindow.setFocusable(false)
+        void refreshClipboardTarget()
+      })
+      if (isDev) await clipboardWindow.loadURL('http://localhost:7331/#clipboard-picker')
+      else await clipboardWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'clipboard-picker' })
+    }
+    if (generation !== clipboardPickerGeneration || vaultSession.getStatus().state !== 'unlocked') return { success: false, cancelled: true }
+    clipboardWindow.webContents.send('clipboard-picker-shown')
+    clipboardWindow.setFocusable(true)
+    clipboardWindow.show()
+    clipboardWindow.focus()
+    return { success: true }
+  } catch (error) {
+    clipboardError = `打开快捷面板失败：${error.message}`
+    broadcastClipboardHistory()
+    return { success: false, error: clipboardError }
+  } finally {
+    clipboardOpening = false
+  }
+}
+
+async function pasteClipboardHistory(id) {
+  if (clipboardPasting) return { success: false, error: '正在粘贴，请稍候。' }
+  clipboardPasting = true
+  const generation = clipboardPickerGeneration
+  try {
+    if (clipboardTargetCapture) await clipboardTargetCapture
+    await refreshClipboardTarget()
+    if (generation !== clipboardPickerGeneration) return { success: false, cancelled: true }
+    const target = clipboardTarget
+    if (vaultSession.getStatus().state !== 'unlocked') return { success: false, error: '密码库已锁定，未执行粘贴。' }
+    clipboardManager.copyHistory(id)
+    // 先从仍持有前台权限的进程启动桥接，再隐藏面板；反过来会让 Windows 拒绝恢复浏览器焦点。
+    const pasteTask = target ? runBridgeCommand('clipboard-paste', target, 3500) : Promise.resolve(null)
+    clipboardWindow?.hide()
+    const result = await pasteTask
+    if (generation !== clipboardPickerGeneration) return { success: false, cancelled: true }
+    if (!result?.success) {
+      // 原窗口改变、提权程序或桥接不可用时不向其他窗口发送按键，保留手动粘贴入口。
+      if (vaultSession.getStatus().state !== 'unlocked') return { success: false, error: '密码库已锁定。' }
+      clipboardWindow?.showInactive()
+      const reason = result?.code === 'elevated-target-denied' ? '目标程序权限较高，无法自动粘贴。' : '未能恢复目标输入位置，请先点击目标输入框，再点选内容重试。'
+      return { success: true, pasted: false, code: result?.code || 'target-unavailable', message: reason }
+    }
+    return { success: true, pasted: true }
+  } finally {
+    clipboardPasting = false
+  }
 }
 
 function findAccountById(data, accountId) {
@@ -246,14 +473,47 @@ if (!gotTheLock) {
     clipboardManager = createClipboardManager({
       readText: () => clipboard.readText(),
       writeText: value => clipboard.writeText(value),
+      readImage: () => /image|bitmap|png|dib/i.test(clipboard.availableFormats().join(' ')) ? clipboard.readImage() : null,
+      writeImage: dataUrl => {
+        const image = nativeImage.createFromDataURL(dataUrl)
+        if (image.isEmpty()) throw new Error('图片内容无效，无法复制。')
+        clipboard.writeImage(image)
+      },
+      loadHistory: () => {
+        const file = path.join(app.getPath('userData'), 'clipboard-history.enc')
+        if (!fs.existsSync(file)) return null
+        if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密服务不可用。')
+        return JSON.parse(safeStorage.decryptString(fs.readFileSync(file)))
+      },
+      saveHistory: state => {
+        if (!safeStorage.isEncryptionAvailable()) throw new Error('系统加密服务不可用，无法保存历史。')
+        const file = path.join(app.getPath('userData'), 'clipboard-history.enc')
+        fs.writeFileSync(`${file}.tmp`, safeStorage.encryptString(JSON.stringify(state)))
+        fs.renameSync(`${file}.tmp`, file)
+      },
+      onHistoryChange: broadcastClipboardHistory,
     })
+    // 用户主动暂停之外持续采集文本和图片；锁定只限制查看，不改变采集规则。
+    clipboardPollTimer = setInterval(() => {
+      try {
+        clipboardManager.capture()
+        if (clipboardError) { clipboardError = ''; broadcastClipboardHistory() }
+      } catch (error) {
+        if (clipboardError !== error.message) { clipboardError = error.message; broadcastClipboardHistory() }
+      }
+    }, 500)
     vaultSession = new VaultSession({
       unlock: password => fileManager.unlockVault(password),
       lock: () => fileManager.lockVault(),
       idleTimeoutMinutes: appSettings.idleTimeoutMinutes,
       onStateChange: status => {
         if (status.state === 'locked') {
+          browserBridge?.revokeSessions()
           clipboardManager.clearOwnedSecret()
+          clipboardTarget = null
+          clipboardWindow?.hide()
+          // 隐藏的选择器也清空渲染状态，避免下次解锁前短暂暴露旧历史。
+          if (clipboardWindow && !clipboardWindow.isDestroyed()) clipboardWindow.webContents.send('clipboard-history-changed', { success: false, items: [], error: '密码库已锁定。' })
           gitSyncManager.cancelSync()
           if (!gitOperationRunning) gitSyncBusy = false
         }
@@ -262,6 +522,11 @@ if (!gotTheLock) {
         }
       },
     })
+    if (isDev) {
+      browserBridge = createBrowserBridge({ handlers: browserVaultHandlers, getStatus: () => vaultSession.getStatus() })
+      try { await browserBridge.start() }
+      catch (error) { console.error(`浏览器密码库连接服务启动失败：${error.message}`) }
+    }
     powerMonitor.on('lock-screen', () => {
       void vaultSession.lock('system')
     })
@@ -337,6 +602,8 @@ if (!gotTheLock) {
     }
     createWindow()
     createTray()
+    const shortcutResult = registerClipboardShortcut(clipboardManager.getHistory().shortcut || DEFAULT_HISTORY_SHORTCUT, false)
+    if (!shortcutResult.success) clipboardError = shortcutResult.error
     if (!globalShortcut.register('CommandOrControl+Shift+L', () => void handleDesktopAutofill())) {
       void dialog.showMessageBox(mainWindow, {
         type: 'warning',
@@ -457,8 +724,12 @@ function finalizeAppQuit() {
     quitFallbackTimer = null
   }
   forceQuit = true
+  stopClipboardTargetTracking()
+  clearInterval(clipboardPollTimer)
+  clipboardManager?.dispose()
   void vaultSession?.lock('quit')
   void bridgeServer?.stop()
+  void browserBridge?.stop()
   destroyTray()
   app.quit()
 }
@@ -598,7 +869,7 @@ ipcMain.handle('window-toggle-top', (event, alwaysOnTop) => setMainWindowAlwaysO
 ipcMain.handle('get-window-state', () => {
   return getMainWindowState()
 })
-ipcMain.handle('get-app-icon', () => currentIconId)
+registerVaultHandler('getAppIcon', 'get-app-icon', () => currentIconId)
 ipcMain.handle('set-app-icon', (event, iconId) => {
   if (![1, 2, 3, 4].includes(iconId)) return { success: false, error: '无效的图标选项。' }
   const icon = nativeImage.createFromPath(getIconPath(iconId))
@@ -612,39 +883,83 @@ ipcMain.handle('set-app-icon', (event, iconId) => {
 })
 
 // File operation IPC
-ipcMain.handle('vault-inspect', async () => {
+// 历史与快捷键只向本应用窗口开放，锁定时禁止读取或修改已保存内容。
+ipcMain.handle('clipboard-history-action', async (event, action, payload = {}) => {
+  if (![mainWindow, clipboardWindow].some(window => window && !window.isDestroyed() && window.webContents === event.sender)) {
+    return { success: false, error: '无效的剪贴板请求来源。' }
+  }
+  if (vaultSession?.getStatus().state !== 'unlocked') return { success: false, error: '请先解锁密码库。' }
+  try {
+    vaultSession.touch()
+    switch (action) {
+      case 'get': return getClipboardSnapshot()
+      case 'appearance': {
+        if (event.sender !== mainWindow?.webContents) return { success: false, error: '仅主窗口可以更新主题。' }
+        if (!['secure', 'compact', 'warm', 'custom'].includes(payload.theme)) return { success: false, error: '无效主题。' }
+        let variables = null
+        if (payload.theme === 'custom') {
+          const result = themeManager.validateCustomTheme({ schemaVersion: 1, id: 'clipboard-theme', name: '剪贴板主题', variables: payload.variables })
+          if (!result.success) return result
+          variables = result.theme.variables
+        }
+        clipboardAppearance = { theme: payload.theme, variables }
+        broadcastClipboardHistory()
+        return { success: true }
+      }
+      case 'open': return await openClipboardPicker()
+      case 'close': return await closeClipboardPicker()
+      case 'focus-search': {
+        if (event.sender !== clipboardWindow?.webContents) return { success: false, error: '无效的快捷面板请求。' }
+        await refreshClipboardTarget()
+        clipboardWindow.setFocusable(true)
+        clipboardWindow.focus()
+        return { success: true }
+      }
+      case 'copy': return clipboardManager.copyHistory(payload.id)
+      case 'paste':
+        if (event.sender !== clipboardWindow?.webContents) return { success: false, error: '请从快捷面板选择粘贴。' }
+        return await pasteClipboardHistory(payload.id)
+      case 'pin': clipboardManager.setPinned(payload.id, payload.pinned); break
+      case 'remove': clipboardManager.removeHistory(payload.id); break
+      case 'clear': clipboardManager.clearHistory(); break
+      case 'enabled': clipboardManager.setEnabled(payload.enabled); break
+      case 'shortcut': return registerClipboardShortcut(payload.shortcut)
+      default: return { success: false, error: '不支持的剪贴板操作。' }
+    }
+    return getClipboardSnapshot()
+  } catch (error) {
+    return { success: false, error: error.message }
+  }
+})
+registerVaultHandler('inspectVault', 'vault-inspect', async () => {
   const result = await fileManager.inspectVault()
   // 渲染层只需要状态来选择创建、迁移或解锁界面，不返回密文、文件路径等内部信息。
   if (result.state === 'locked') return { state: 'locked' }
   return result
 })
-ipcMain.handle('vault-unlock', async (event, password) => {
-  return await vaultSession.unlock(password)
+registerVaultHandler('unlockVault', 'vault-unlock', async (event, password) => {
+  return await queueVaultMutation(() => vaultSession.unlock(password), false)
 })
-ipcMain.handle('vault-create', async (event, password) => {
-  const result = await fileManager.createVault(password)
-  if (result.success) vaultSession.adoptData(result.data)
-  return result
+registerVaultHandler('createVault', 'vault-create', async (event, password) => {
+  return await queueVaultSetup(fileManager.createVault, password)
 })
-ipcMain.handle('vault-migrate', async (event, password) => {
-  const result = await fileManager.migratePlaintextVault(password)
-  if (result.success) vaultSession.adoptData(result.data)
-  return result
+registerVaultHandler('migrateVault', 'vault-migrate', async (event, password) => {
+  return await queueVaultSetup(fileManager.migratePlaintextVault, password)
 })
-ipcMain.handle('vault-lock', async (event, reason = 'manual') => {
+registerVaultHandler('lockVault', 'vault-lock', async (event, reason = 'manual') => {
   return await vaultSession.lock(reason)
 })
-ipcMain.handle('vault-touch', () => {
+registerVaultHandler('touchVault', 'vault-touch', () => {
   vaultSession.touch()
   return vaultSession.getStatus()
 })
-ipcMain.handle('vault-set-idle-timeout', (event, minutes) => {
+registerVaultHandler('setVaultIdleTimeout', 'vault-set-idle-timeout', (event, minutes) => {
   const saveResult = appSettingsManager.saveIdleTimeoutMinutes(minutes)
   if (!saveResult.success) return saveResult
   vaultSession.setIdleTimeoutMinutes(minutes)
   return { success: true, status: vaultSession.getStatus() }
 })
-ipcMain.handle('vault-copy-secret', (event, value, ttlMs = 30_000) => {
+registerVaultHandler('copySecret', 'vault-copy-secret', (event, value, ttlMs = 30_000) => {
   if (vaultSession.getStatus().state !== 'unlocked') {
     return { success: false, error: '密码库尚未解锁，不能复制敏感信息。' }
   }
@@ -654,7 +969,7 @@ ipcMain.handle('vault-copy-secret', (event, value, ttlMs = 30_000) => {
     return { success: false, error: error.message }
   }
 })
-ipcMain.handle('login-target-normalize-website', (event, value) => {
+registerVaultHandler('normalizeWebsiteTarget', 'login-target-normalize-website', (event, value) => {
   const origin = normalizeWebsiteOrigin(value)
   return origin
     ? { success: true, origin }
@@ -684,7 +999,7 @@ ipcMain.handle('login-target-capture-foreground', async () => {
   return result
 })
 
-ipcMain.handle('vault-write-data', async (event, data, baseData) => queueVaultMutation(async () => {
+registerVaultHandler('writeVaultData', 'vault-write-data', async (event, data, baseData) => queueVaultMutation(async () => {
   if (vaultSession.getStatus().state !== 'unlocked') {
     return { success: false, error: '密码库尚未解锁，不能写入数据。' }
   }
@@ -800,9 +1115,13 @@ ipcMain.handle('native-host-unregister', async () => {
     return { success: false, error: error.message }
   }
 })
-ipcMain.handle('read-custom-themes', async () => {
+registerVaultHandler('readCustomThemes', 'read-custom-themes', async () => {
   return await themeManager.readCustomThemes()
 })
+// 网页可查看历史；系统粘贴、快捷键和历史管理仍由桌面窗口执行。
+browserVaultHandlers.clipboardHistoryAction = async action => action === 'get'
+  ? getClipboardSnapshot()
+  : { success: false, error: '剪贴板历史管理请在桌面应用中操作。' }
 ipcMain.handle('import-theme-file', async () => {
   return await themeManager.importThemeFile(mainWindow)
 })

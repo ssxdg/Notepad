@@ -21,6 +21,7 @@ function mapInspectionToStatus(result) {
 }
 
 export function useVaultSession() {
+  const isBrowser = Boolean(window.electronAPI?.isBrowser)
   const [status, setStatus] = useState(INITIAL_STATUS)
   const [data, setData] = useState(null)
   const lastTouchRef = useRef(0)
@@ -54,6 +55,7 @@ export function useVaultSession() {
         setData(result.data)
         setStatus(previous => ({
           ...previous,
+          ...result.status,
           state: 'unlocked',
           reason: null,
           error: '',
@@ -117,6 +119,7 @@ export function useVaultSession() {
   }, [])
 
   return {
+    isBrowser,
     status,
     data,
     inspect,

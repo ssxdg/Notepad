@@ -41,6 +41,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   },
   writeVaultData: (data, baseData) => ipcRenderer.invoke('vault-write-data', data, baseData),
   copySecret: (value, ttlMs = 30_000) => ipcRenderer.invoke('vault-copy-secret', value, ttlMs),
+  // 渲染层只传操作与记录 ID，不接触系统剪贴板、历史文件路径和原生自动化参数。
+  clipboardHistoryAction: (action, payload) => ipcRenderer.invoke('clipboard-history-action', action, payload),
+  onClipboardHistoryChanged: callback => {
+    const listener = (event, snapshot) => callback(snapshot)
+    ipcRenderer.on('clipboard-history-changed', listener)
+    return () => ipcRenderer.removeListener('clipboard-history-changed', listener)
+  },
+  onClipboardPickerShown: callback => {
+    const listener = () => callback()
+    ipcRenderer.on('clipboard-picker-shown', listener)
+    return () => ipcRenderer.removeListener('clipboard-picker-shown', listener)
+  },
   normalizeWebsiteTarget: (value) => ipcRenderer.invoke('login-target-normalize-website', value),
   selectExecutableTarget: () => ipcRenderer.invoke('login-target-select-executable'),
   captureForegroundTarget: () => ipcRenderer.invoke('login-target-capture-foreground'),

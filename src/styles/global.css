@@ -163,6 +163,99 @@ body {
   overflow: hidden;
 }
 
+/* 浏览器沿用桌面布局，禁用的桌面专属操作以统一状态呈现。 */
+.app[data-browser="true"] .titlebar button:disabled,
+.app[data-browser="true"] .bottombar button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 剪贴板页面和快捷窗口共用布局，主题颜色统一沿用应用变量。 */
+.clipboard-history {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 18px;
+  min-width: 0;
+  min-height: 0;
+  padding: 28px;
+  color: var(--text);
+  background: var(--app-bg);
+  overflow: hidden;
+}
+.clipboard-header, .clipboard-capture-toggle, .clipboard-settings,
+.clipboard-toolbar, .clipboard-footer, .clipboard-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.clipboard-header, .clipboard-footer, .clipboard-item-meta { justify-content: space-between; }
+.clipboard-header { align-items: flex-start; }
+.clipboard-header > div:first-child { min-width: 0; }
+.clipboard-header h2 { font-size: 20px; font-weight: 600; letter-spacing: 0.4px; }
+.clipboard-header p { margin-top: 6px; color: var(--text-muted); font-size: 13px; line-height: 1.6; }
+.clipboard-capture-toggle { flex-shrink: 0; font-size: 13px; }
+.clipboard-settings, .clipboard-toolbar { flex-wrap: wrap; }
+.clipboard-settings { padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.clipboard-toolbar { justify-content: space-between; }
+.clipboard-settings label { font-size: 13px; color: var(--text-muted); }
+.clipboard-settings .clipboard-shortcut-input { width: 180px; cursor: pointer; }
+.clipboard-search { flex-shrink: 0; }
+.clipboard-history .ant-input-search .ant-input-group { border-radius: 10px; overflow: hidden; }
+.clipboard-list { flex: 1; min-height: 0; overflow-y: auto; padding: 2px 4px 2px 2px; scrollbar-gutter: stable; }
+.clipboard-item {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.clipboard-item:hover { border-color: var(--accent); }
+.clipboard-item[data-selected="true"] { border-color: var(--accent); background: var(--active-bg); box-shadow: 0 0 0 1px var(--focus-ring); }
+.clipboard-item-content {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  padding: 16px;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.clipboard-item-meta { margin-bottom: 10px; color: var(--text-muted); font-size: 12px; flex-wrap: wrap; }
+.clipboard-item-text {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+}
+.clipboard-image-preview { display: flex; justify-content: center; align-items: center; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-muted); }
+.clipboard-image-preview img { display: block; width: auto; height: auto; max-width: 100%; max-height: 180px; object-fit: contain; border-radius: 6px; }
+.clipboard-item-actions { display: flex; align-items: center; flex-wrap: wrap; align-content: center; gap: 8px; padding: 12px 16px; }
+.clipboard-footer { flex-wrap: wrap; padding-top: 12px; border-top: 1px solid var(--border); color: var(--text-muted); font-size: 12px; line-height: 1.6; }
+.clipboard-message, .clipboard-warning { padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.clipboard-message { color: var(--text); background: var(--surface-raised); }
+.clipboard-warning { color: var(--warning); }
+.clipboard-empty { text-align: center; padding: 48px 0; color: var(--text-muted); }
+.sidebar-clipboard-btn { width: 100%; border: 0; font: inherit; text-align: left; background: transparent; }
+.clipboard-item-content:focus-visible, .sidebar-clipboard-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -3px; }
+.clipboard-picker { position: relative; padding: 22px; gap: 14px; border: 0; border-radius: 14px; }
+/* 移除头部后沿用顶部留白拖动无边框窗口，不额外占用列表空间。 */
+.clipboard-picker::before { content: ''; position: absolute; inset: 0 0 auto; height: 16px; -webkit-app-region: drag; }
+.clipboard-picker .clipboard-item { flex-direction: column; gap: 0; }
+.clipboard-picker .clipboard-item-actions { justify-content: flex-end; padding-top: 0; }
+@media (max-width: 760px) {
+  .clipboard-history { padding: 20px; gap: 14px; }
+  .clipboard-item { flex-direction: column; gap: 0; }
+  .clipboard-item-actions { justify-content: flex-end; padding-top: 0; }
+}
+
 /* ===== Buttons ===== */
 .btn {
   display: inline-flex;
