@@ -8,11 +8,12 @@ const INITIAL_STATUS = {
 }
 
 function mapInspectionToStatus(result) {
-  if (result?.state === 'missing') return { ...INITIAL_STATUS, state: 'create' }
+  if (result?.state === 'missing') return { ...INITIAL_STATUS, ...result, state: 'create' }
   if (result?.state === 'plaintext') {
-    return { ...INITIAL_STATUS, state: 'migrate', schemaVersion: result.schemaVersion }
+    return { ...INITIAL_STATUS, ...result, state: 'migrate' }
   }
-  if (result?.state === 'locked') return { ...INITIAL_STATUS, state: 'locked' }
+  if (result?.state === 'locked') return { ...INITIAL_STATUS, ...result, state: 'locked' }
+  if (result?.state === 'unlocked') return { ...INITIAL_STATUS, ...result.status, state: 'unlocked' }
   return {
     ...INITIAL_STATUS,
     state: 'error',
@@ -25,8 +26,10 @@ export function useVaultSession() {
   const [status, setStatus] = useState(INITIAL_STATUS)
   const [data, setData] = useState(null)
   const lastTouchRef = useRef(0)
+  const statusEpochRef = useRef(0)
 
   const inspect = useCallback(async () => {
+    const epoch = ++statusEpochRef.current
     if (!window.electronAPI?.inspectVault) {
       setStatus({ ...INITIAL_STATUS, state: 'error', error: '当前环境不支持本地密码库。' })
       return
@@ -34,8 +37,11 @@ export function useVaultSession() {
     try {
       setStatus(previous => ({ ...previous, state: 'loading', error: '' }))
       const result = await window.electronAPI.inspectVault()
+      if (epoch !== statusEpochRef.current) return
+      setData(result?.state === 'unlocked' ? result.data : null)
       setStatus(mapInspectionToStatus(result))
     } catch (error) {
+      if (epoch !== statusEpochRef.current) return
       setStatus({ ...INITIAL_STATUS, state: 'error', error: error.message })
     }
   }, [])
@@ -43,14 +49,26 @@ export function useVaultSession() {
   useEffect(() => {
     inspect()
     return window.electronAPI?.onVaultStatusChanged?.((nextStatus) => {
+      const epoch = ++statusEpochRef.current
       if (nextStatus?.state === 'locked') setData(null)
+      // 桌面会话也可能由浏览器连接或系统免密打开，收到解锁通知后补取数据，避免停留在加载页。
+      if (!isBrowser && nextStatus?.state === 'unlocked') {
+        window.electronAPI.inspectVault().then(result => {
+          if (epoch === statusEpochRef.current && result?.state === 'unlocked') setData(result.data)
+        }).catch(error => {
+          if (epoch === statusEpochRef.current) setStatus(previous => ({ ...previous, error: error.message }))
+        })
+      }
       setStatus(previous => ({ ...previous, ...nextStatus }))
     })
-  }, [inspect])
+  }, [inspect, isBrowser])
 
-  const openVault = useCallback(async (method, password) => {
+  const openVault = useCallback(async (method, password, remember) => {
+    statusEpochRef.current++
     try {
-      const result = await method(password)
+      const result = await method(password, remember)
+      statusEpochRef.current++
+      if (result?.warning) await window.electronAPI.showMessageBox?.({ type: 'warning', message: result.warning })
       if (result?.success) {
         setData(result.data)
         setStatus(previous => ({
@@ -79,19 +97,20 @@ export function useVaultSession() {
     }
   }, [])
 
-  const unlock = useCallback(password => (
-    openVault(window.electronAPI.unlockVault, password)
+  const unlock = useCallback((password, remember) => (
+    openVault(window.electronAPI.unlockVault, password, remember)
   ), [openVault])
 
-  const create = useCallback(password => (
-    openVault(window.electronAPI.createVault, password)
+  const create = useCallback((password, remember) => (
+    openVault(window.electronAPI.createVault, password, remember)
   ), [openVault])
 
-  const migrate = useCallback(password => (
-    openVault(window.electronAPI.migrateVault, password)
+  const migrate = useCallback((password, remember) => (
+    openVault(window.electronAPI.migrateVault, password, remember)
   ), [openVault])
 
   const lock = useCallback(async (reason = 'manual') => {
+    statusEpochRef.current++
     const result = await window.electronAPI?.lockVault?.(reason)
     setData(null)
     setStatus(previous => ({ ...previous, state: 'locked', reason, error: '', retryAfterMs: 0 }))
@@ -118,6 +137,12 @@ export function useVaultSession() {
     return result
   }, [])
 
+  const updateSecurity = useCallback(async (currentPassword, options) => {
+    const result = await window.electronAPI?.updateVaultSecurity?.(currentPassword, options)
+    if (result?.success) setStatus(previous => ({ ...previous, ...result.status }))
+    return result
+  }, [])
+
   return {
     isBrowser,
     status,
@@ -129,5 +154,6 @@ export function useVaultSession() {
     lock,
     touch,
     setIdleTimeoutMinutes,
+    updateSecurity,
   }
 }

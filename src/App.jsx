@@ -6,7 +6,7 @@ import ClipboardHistory from './components/ClipboardHistory'
 import NotesPad from './components/NotesPad'
 import BottomBar from './components/BottomBar'
 import AppDialog from './components/AppDialog'
-import VaultUnlock from './components/VaultUnlock'
+import VaultUnlock, { VaultSecuritySettings } from './components/VaultUnlock'
 import BrowserExtensionSettings from './components/BrowserExtensionSettings'
 import GitSyncSettings from './components/GitSyncSettings'
 import GitSyncDialog from './components/GitSyncDialog'
@@ -60,11 +60,13 @@ function App() {
     create: createVault,
     migrate: migrateVault,
     lock: lockVault,
-    setIdleTimeoutMinutes,
+    updateSecurity,
   } = useVaultSession()
   const [data, setData] = useState(null)
   const [customThemes, setCustomThemes] = useState([])
   const [iconId, setIconId] = useState(4)
+  const [coverTheme, setCoverTheme] = useState('secure')
+  const coverThemeEpochRef = useRef(0)
   const [activeTabId, setActiveTabId] = useState(null)
   const [activeSection, setActiveSection] = useState('tabs')
   // 账号区会在切换到记事本时卸载；视图模式放在 App 层才能让用户切回来时保留列表/卡片选择。
@@ -73,6 +75,7 @@ function App() {
   const [dialog, setDialog] = useState(null)
   const [isBrowserSettingsOpen, setIsBrowserSettingsOpen] = useState(false)
   const [isGitSettingsOpen, setIsGitSettingsOpen] = useState(false)
+  const [isSecuritySettingsOpen, setIsSecuritySettingsOpen] = useState(false)
   const [gitSyncAction, setGitSyncAction] = useState(null)
   const [gitSyncFeedback, setGitSyncFeedback] = useState(null)
   const gitSyncInFlightRef = useRef(false)
@@ -132,6 +135,7 @@ function App() {
       gitSyncInFlightRef.current = false
       syncWriteBlockedRef.current = false
       setSyncDialog(null)
+      setIsSecuritySettingsOpen(false)
       setGitSyncAction(null)
       setGitSyncFeedback(null)
       latestDataRef.current = null
@@ -245,6 +249,13 @@ function App() {
     await flushScheduledSave()
     await lockVault('manual')
   }, [flushScheduledSave, lockVault])
+
+  const handleSecuritySave = useCallback(async (currentPassword, options) => {
+    // 更换加密密码前先清空防抖保存队列，确保最近一次编辑也使用新密码保存。
+    const flushed = await flushScheduledSave()
+    if (flushed?.success === false) return { success: false, error: '当前数据尚未保存，暂不能修改安全设置。' }
+    return await updateSecurity(currentPassword, options)
+  }, [flushScheduledSave, updateSecurity])
 
   const scheduleSave = useCallback((newData) => {
     latestDataRef.current = newData
@@ -360,7 +371,7 @@ function App() {
           return
         }
         // 表单弹窗自行判断是否有未保存内容；焦点暂时在弹窗外时也不能隐藏主窗口。
-        if (document.querySelector('.modal-overlay')) {
+        if (document.querySelector('.modal-overlay, .vault-security-modal')) {
           event.preventDefault()
           return
         }
@@ -901,6 +912,23 @@ function App() {
   const selectedIcon = APP_ICON_OPTIONS.find(option => option.value === iconId)?.image || iconFour
 
   useEffect(() => {
+    const epoch = coverThemeEpochRef.current
+    window.electronAPI?.getAppTheme?.().then(theme => {
+      if (epoch === coverThemeEpochRef.current) setCoverTheme(theme)
+    }).catch(error => showStatus(`读取封面主题失败：${error.message}`))
+  }, [showStatus])
+
+  useEffect(() => {
+    if (!data?.theme) return
+    coverThemeEpochRef.current++
+    setCoverTheme(data.theme)
+    // 主题引用独立保存，锁定和重启后均可复用；不向外复制任何账号、密码或记事本内容。
+    window.electronAPI?.setAppTheme?.(data.theme).then(result => {
+      if (result?.success === false) showStatus(result.error || '保存封面主题失败')
+    }).catch(error => showStatus(`保存封面主题失败：${error.message}`))
+  }, [data?.theme, showStatus])
+
+  useEffect(() => {
     if (!data || isBrowser || !window.electronAPI?.clipboardHistoryAction) return
     const custom = customThemes.find(item => item.id === getCustomThemeId(data.theme))
     // 独立快捷窗口不挂载 App，通过主进程同步当前内置或自定义主题。
@@ -912,7 +940,10 @@ function App() {
   }, [data?.theme, customThemes, isBrowser, showStatus])
 
   if (vaultStatus.state !== 'unlocked') {
+    const customCoverTheme = customThemes.find(theme => theme.id === getCustomThemeId(coverTheme))
     return (
+      <div className="app vault-cover" data-theme={customCoverTheme ? 'custom' : BUILT_IN_THEME_VALUES.has(coverTheme) ? coverTheme : 'secure'}
+        style={customCoverTheme?.variables}>
       <VaultUnlock
         appIcon={selectedIcon}
         status={vaultStatus}
@@ -921,6 +952,7 @@ function App() {
         onMigrate={migrateVault}
         onRetry={inspectVault}
       />
+      </div>
     )
   }
 
@@ -954,8 +986,7 @@ function App() {
         onDeleteTheme={deleteActiveCustomTheme}
         canDeleteTheme={Boolean(activeCustomTheme)}
         onLock={handleVaultLock}
-        idleTimeoutMinutes={vaultStatus.idleTimeoutMinutes ?? 15}
-        onIdleTimeoutChange={setIdleTimeoutMinutes}
+        onSecuritySettings={() => setIsSecuritySettingsOpen(true)}
         onWindowClose={handleWindowClose}
       />
       <div className="app-body">
@@ -1035,6 +1066,14 @@ function App() {
         onRestore={restoreSyncSnapshot}
       />}
       <AppDialog dialog={dialog} onClose={closeDialog} onConfirm={confirmDialog} />
+      {isSecuritySettingsOpen && <VaultSecuritySettings
+        theme={rootTheme}
+        idleTimeoutMinutes={vaultStatus.idleTimeoutMinutes ?? 15}
+        rememberPasswordEnabled={vaultStatus.rememberPasswordEnabled}
+        canRememberPassword={vaultStatus.canRememberPassword}
+        onSave={handleSecuritySave}
+        onClose={() => setIsSecuritySettingsOpen(false)}
+      />}
       {isBrowserSettingsOpen && (
         <BrowserExtensionSettings
           onClose={() => setIsBrowserSettingsOpen(false)}

@@ -10,15 +10,18 @@ contextBridge.exposeInMainWorld('electronAPI', {
   getWindowState: () => ipcRenderer.invoke('get-window-state'),
   getAppIcon: () => ipcRenderer.invoke('get-app-icon'),
   setAppIcon: (iconId) => ipcRenderer.invoke('set-app-icon', iconId),
+  getAppTheme: () => ipcRenderer.invoke('get-app-theme'),
+  setAppTheme: (theme) => ipcRenderer.invoke('set-app-theme', theme),
 
   // File operations
   inspectVault: () => ipcRenderer.invoke('vault-inspect'),
-  unlockVault: (password) => ipcRenderer.invoke('vault-unlock', password),
-  createVault: (password) => ipcRenderer.invoke('vault-create', password),
-  migrateVault: (password) => ipcRenderer.invoke('vault-migrate', password),
+  unlockVault: (password, remember) => ipcRenderer.invoke('vault-unlock', password, remember),
+  createVault: (password, remember) => ipcRenderer.invoke('vault-create', password, remember),
+  migrateVault: (password, remember) => ipcRenderer.invoke('vault-migrate', password, remember),
   lockVault: (reason = 'manual') => ipcRenderer.invoke('vault-lock', reason),
   touchVault: () => ipcRenderer.invoke('vault-touch'),
   setVaultIdleTimeout: (minutes) => ipcRenderer.invoke('vault-set-idle-timeout', minutes),
+  updateVaultSecurity: (currentPassword, options) => ipcRenderer.invoke('vault-update-security', currentPassword, options),
   onVaultStatusChanged: (callback) => {
     const listener = (event, status) => callback(status)
     ipcRenderer.on('vault-status-changed', listener)

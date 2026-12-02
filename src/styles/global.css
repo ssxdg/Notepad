@@ -1870,17 +1870,19 @@ body {
 }
 
 /* 密码库锁定页独立于业务数据渲染，锁定后页面中不保留账号和记事本组件。 */
+.vault-cover { overflow: auto; }
 .vault-gate {
   min-height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 32px;
-  color: #E2E8F0;
+  flex-shrink: 0;
+  color: var(--text);
   background:
-    radial-gradient(circle at 20% 20%, rgba(14, 165, 233, 0.18), transparent 34%),
-    radial-gradient(circle at 80% 80%, rgba(99, 102, 241, 0.16), transparent 30%),
-    #0F172A;
+    radial-gradient(circle at 20% 20%, color-mix(in srgb, var(--accent) 18%, transparent), transparent 34%),
+    radial-gradient(circle at 80% 80%, color-mix(in srgb, var(--accent-strong) 16%, transparent), transparent 30%),
+    var(--app-bg);
   position: relative;
 }
 
@@ -1897,14 +1899,14 @@ body {
   height: 32px;
   border: 0;
   border-radius: 6px;
-  color: #CBD5E1;
+  color: var(--text-muted);
   background: transparent;
   cursor: pointer;
 }
 
 .vault-window-actions button:hover {
-  color: #FFFFFF;
-  background: rgba(255, 255, 255, 0.1);
+  color: var(--text);
+  background: var(--active-bg);
 }
 
 .vault-unlock-card {
@@ -1913,10 +1915,10 @@ body {
   flex-direction: column;
   gap: 12px;
   padding: 34px;
-  border: 1px solid rgba(148, 163, 184, 0.24);
+  border: 1px solid var(--border);
   border-radius: 16px;
-  background: rgba(30, 41, 59, 0.94);
-  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.38);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
 }
 
 .vault-unlock-icon {
@@ -1928,44 +1930,79 @@ body {
 
 .vault-unlock-card h1 {
   margin: 4px 0 0;
-  color: #F8FAFC;
+  color: var(--text);
   font-size: 22px;
   text-align: center;
 }
 
 .vault-unlock-card p {
   margin: 0;
-  color: #94A3B8;
+  color: var(--text-muted);
   line-height: 1.6;
 }
 
 .vault-unlock-card label {
   margin-top: 4px;
-  color: #CBD5E1;
+  color: var(--text);
   font-size: 13px;
 }
 
 .vault-unlock-card input {
   height: 42px;
   padding: 0 12px;
-  border: 1px solid #475569;
+  border: 1px solid var(--border);
   border-radius: 8px;
   outline: none;
-  color: #F8FAFC;
-  background: #0F172A;
+  color: var(--text);
+  background: var(--input-bg);
 }
 
 .vault-unlock-card input:focus {
-  border-color: #38BDF8;
-  box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.18);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+
+/* 明文显示仅影响当前输入框，方便核对 PIN 与空格等字符，不改变密码内容。 */
+.vault-password-field { display: flex; align-items: center; gap: 8px; }
+.vault-password-field input { flex: 1; min-width: 0; }
+.vault-password-field button {
+  min-height: 42px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  color: var(--accent-strong);
+  background: var(--active-bg);
+  cursor: pointer;
 }
 
 .vault-unlock-card .vault-warning {
-  color: #FBBF24;
+  color: var(--warning);
 }
 
+/* 免密选项沿用解锁卡片配色，复选框不使用密码输入框的固定高度。 */
+.vault-unlock-card .vault-remember {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.vault-remember input[type="checkbox"] {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  accent-color: var(--accent);
+}
+
+/* 安全设置入口保留文字，避免用户只能靠图标猜测密码和 PIN 的修改位置。 */
+.titlebar-btn.vault-settings-btn { width: auto; padding: 0 10px; white-space: nowrap; }
+.vault-security-modal { -webkit-app-region: no-drag; }
+.vault-security-actions { display: flex; justify-content: flex-end; margin-top: 20px; }
+
 .vault-unlock-card .vault-error {
-  color: #FCA5A5;
+  color: var(--danger);
 }
 
 .vault-retry {
@@ -1978,35 +2015,8 @@ body {
 }
 
 .vault-loading {
-  color: #CBD5E1;
+  color: var(--text-muted);
   font-size: 15px;
-}
-
-.vault-timeout-select {
-  height: 30px;
-  margin-right: 2px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--titlebar-text);
-  background: var(--titlebar-bg);
-  font-size: 12px;
-}
-
-.vault-timeout-input {
-  width: 72px;
-  height: 30px;
-  margin-right: 2px;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--titlebar-text);
-  background: var(--titlebar-bg);
-  font-size: 12px;
-  outline: none;
-}
-
-.vault-timeout-input:focus {
-  border-color: var(--accent);
 }
 
 .login-target-editor {

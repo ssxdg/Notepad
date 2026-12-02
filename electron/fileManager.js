@@ -67,7 +67,7 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
     return { state: 'corrupt', error: '密码库不是有效的业务数据或加密信封。' }
   }
 
-  async function writeVerifiedEnvelope(data, password, expectedSession = null) {
+  async function writeVerifiedEnvelope(data, password, expectedSession = null, expectedPassword = password) {
     const envelope = await encryptVault(data, password)
     await fsApi.writeFile(tempFile, JSON.stringify(envelope, null, 2), 'utf8')
 
@@ -81,7 +81,7 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
       throw new Error('加密密码库回读数据不一致。')
     }
 
-    if (expectedSession !== null && (expectedSession !== sessionGeneration || activePassword !== password)) throw new Error('密码库会话已变化，已停止写入。')
+    if (expectedSession !== null && (expectedSession !== sessionGeneration || activePassword !== expectedPassword)) throw new Error('密码库会话已变化，已停止写入。')
     await fsApi.rename(tempFile, dataFile)
   }
 
@@ -124,6 +124,33 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
     activePassword = null
     pendingEncryptedImport = null
     return { success: true }
+  }
+
+  async function changeMasterPassword(currentPassword, newPassword) {
+    const ticket = sessionGeneration
+    const previousPassword = activePassword
+    if (!previousPassword) return { success: false, error: '请先解锁密码库。' }
+    if (newPassword !== null && (typeof newPassword !== 'string'
+      || !(/^\d{6,}$/.test(newPassword) || newPassword.length >= 12))) {
+      return { success: false, error: '请设置至少 6 位纯数字 PIN，或至少 12 个字符的主密码。' }
+    }
+    try {
+      const state = await inspectVault()
+      if (state.state !== 'locked') throw new Error(state.error || '当前密码库不允许修改主密码。')
+      const data = normalizeData(await decryptVault(state.envelope, currentPassword))
+      if (ticket !== sessionGeneration) throw new Error('密码库会话已变化，请重新解锁。')
+      // null 只验证当前密码，供免密偏好更新使用；更换密码仍执行原子写入和回读校验。
+      if (newPassword !== null) {
+        await writeVerifiedEnvelope(data, newPassword, ticket, previousPassword)
+        // 锁定可能发生在原子替换期间；新密码已经生效，但不得恢复已清空的内存会话。
+        if (ticket !== sessionGeneration) return { success: false, passwordChanged: true, error: '主密码已更新，请使用新密码重新解锁。' }
+        activePassword = newPassword
+        sessionGeneration++
+      }
+      return { success: true, data, passwordChanged: newPassword !== null }
+    } catch (error) {
+      return { success: false, error: error.message }
+    }
   }
 
   function cancelImport() {
@@ -318,6 +345,7 @@ function createFileManager({ dataFile, fsApi = fs, dialogApi } = {}) {
     createVault,
     unlockVault,
     lockVault,
+    changeMasterPassword,
     encryptSessionData,
     decryptSessionData,
     migratePlaintextVault,
@@ -348,6 +376,7 @@ module.exports = {
   createVault: (...args) => getDefaultManager().createVault(...args),
   unlockVault: (...args) => getDefaultManager().unlockVault(...args),
   lockVault: (...args) => getDefaultManager().lockVault(...args),
+  changeMasterPassword: (...args) => getDefaultManager().changeMasterPassword(...args),
   encryptSessionData: (...args) => getDefaultManager().encryptSessionData(...args),
   decryptSessionData: (...args) => getDefaultManager().decryptSessionData(...args),
   migratePlaintextVault: (...args) => getDefaultManager().migratePlaintextVault(...args),

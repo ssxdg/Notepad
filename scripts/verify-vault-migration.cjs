@@ -271,7 +271,52 @@ async function verifyEncryptedBackupAndDangerousPlaintextExport() {
   })
 }
 
+async function verifyMasterPasswordChange() {
+  await withTempVault(async ({ dataFile }) => {
+    const manager = createFileManager({ dataFile })
+    await manager.createVault(PASSWORD)
+    const data = createLegacyData('keep-existing-vault-data')
+    await manager.writeEncryptedData(data)
+    const original = await fs.readFile(dataFile, 'utf8')
+    assert.strictEqual((await manager.changeMasterPassword('wrong-password', '001234')).success, false)
+    assert.strictEqual(await fs.readFile(dataFile, 'utf8'), original)
+    assert.strictEqual((await manager.changeMasterPassword(PASSWORD, '12345')).success, false)
+    assert.strictEqual(await fs.readFile(dataFile, 'utf8'), original)
+    // 仅验证当前密码以修改免密偏好时，不重新写入密码库。
+    assert.strictEqual((await manager.changeMasterPassword(PASSWORD, null)).success, true)
+    assert.strictEqual(await fs.readFile(dataFile, 'utf8'), original)
+    assert.strictEqual((await manager.changeMasterPassword(PASSWORD, '001234')).success, true)
+    assert.strictEqual((await manager.writeEncryptedData(data)).success, true)
+    const changed = JSON.parse(await fs.readFile(dataFile, 'utf8'))
+    assert.strictEqual((await decryptVault(changed, '001234')).tabs.find(tab => tab.id === 'legacy-tab').accounts[0].password, 'keep-existing-vault-data')
+    await assert.rejects(decryptVault(changed, PASSWORD))
+    manager.lockVault()
+    assert.strictEqual((await manager.changeMasterPassword('001234', PASSWORD)).success, false)
+    assert.strictEqual((await manager.unlockVault('001234')).success, true)
+    assert.strictEqual((await manager.changeMasterPassword('001234', PASSWORD)).success, true)
+    assert.strictEqual((await manager.unlockVault(PASSWORD)).data.tabs.find(tab => tab.id === 'legacy-tab').accounts[0].password, 'keep-existing-vault-data')
+    const beforeFailure = await fs.readFile(dataFile, 'utf8')
+    const failedWrite = createFileManager({ dataFile, fsApi: { ...fs,
+      rename: async () => { throw new Error('disk write rejected') },
+    } })
+    await failedWrite.unlockVault(PASSWORD)
+    assert.strictEqual((await failedWrite.changeMasterPassword(PASSWORD, '001234')).success, false)
+    assert.strictEqual(await fs.readFile(dataFile, 'utf8'), beforeFailure)
+    assert.strictEqual((await failedWrite.unlockVault(PASSWORD)).success, true)
+    // 加密过程中锁定时禁止提交新密码，防止恢复已经清空的会话。
+    let racingManager
+    racingManager = createFileManager({ dataFile, fsApi: { ...fs,
+      writeFile: async (...args) => { racingManager.lockVault(); return await fs.writeFile(...args) },
+    } })
+    await racingManager.unlockVault(PASSWORD)
+    assert.strictEqual((await racingManager.changeMasterPassword(PASSWORD, '001234')).success, false)
+    assert.strictEqual(await fs.readFile(dataFile, 'utf8'), beforeFailure)
+    assert.strictEqual((await racingManager.writeEncryptedData(data)).success, false)
+  })
+}
+
 async function main() {
+  await verifyMasterPasswordChange()
   await verifyFirstInstall()
   await verifyPlaintextMigration()
   await verifyEncryptedUnlockFailures()

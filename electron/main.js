@@ -5,7 +5,7 @@ const fs = require('fs')
 const fileManager = require('./fileManager')
 const themeManager = require('./themeManager')
 const windowStateManager = require('./windowStateManager')
-const { VaultSession } = require('./vaultSession')
+const { VaultSession, isValidIdleTimeoutMinutes } = require('./vaultSession')
 const { createClipboardManager, DEFAULT_HISTORY_SHORTCUT } = require('./clipboardManager')
 const { normalizeWebsiteOrigin, normalizeExecutablePath, findCredentialsForApp, findMatchingAppTarget } = require('./credentialMatcher')
 const { createBridgeServer, getCurrentUserSid, writeBridgeConfig } = require('./bridgeServer')
@@ -58,6 +58,26 @@ function registerVaultHandler(method, channel, handler) {
 }
 let nativeHostManager
 let appSettingsManager
+let startupUnlockError = ''
+
+function applyRememberPassword(result, password, remember, event, idleTimeoutMinutes) {
+  // 只有桌面主窗口明确勾选后才保存凭据，开发浏览器不能开启系统免密。
+  if (result.success && event?.sender && event.sender === mainWindow?.webContents
+    && vaultSession.getStatus().state === 'unlocked') {
+    if (remember === true) {
+      const saved = appSettingsManager.rememberPassword(password)
+      if (saved.success) vaultSession.setIdleTimeoutMinutes(0)
+      else result.warning = `密码库已打开，但本机免密未开启：${saved.error}`
+    } else if (idleTimeoutMinutes !== undefined || appSettingsManager.readSettings().protectedPassword) {
+      const minutes = idleTimeoutMinutes ?? 15
+      const saved = appSettingsManager.saveIdleTimeoutMinutes(minutes, { forgetPassword: true })
+      if (saved.success) vaultSession.setIdleTimeoutMinutes(minutes)
+      else result.warning = `密码库已打开，但本机免密未取消：${saved.error}`
+    }
+  }
+  return { ...result, status: { ...vaultSession.getStatus(),
+    rememberPasswordEnabled: Boolean(appSettingsManager.readSettings().protectedPassword) } }
+}
 // 普通写入串行执行；同步预览至确认期间暂停编辑器和插件写入。
 let vaultMutationTail = Promise.resolve()
 let gitSyncBusy = false
@@ -444,7 +464,7 @@ if (!gotTheLock) {
 
   // 只有获得单实例锁的应用才启动
   app.whenReady().then(async () => {
-    appSettingsManager = createAppSettingsManager()
+    appSettingsManager = createAppSettingsManager({ safeStorageApi: safeStorage })
     gitSyncManager = createGitSyncManager({
       userDataPath: app.getPath('userData'), safeStorage,
       vault: {
@@ -599,6 +619,16 @@ if (!gotTheLock) {
       await bridgeServer.start()
     } catch (error) {
       console.error(`SafeVault Bridge 服务启动失败：${error.message}`)
+    }
+    // 自动解锁仅在应用启动时尝试一次，手动锁定后不会因页面刷新再次自动打开。
+    try {
+      const password = appSettingsManager.readRememberedPassword()
+      if (password) {
+        const result = await vaultSession.unlock(password)
+        if (!result.success) startupUnlockError = '本机免密凭据已失效，请输入主密码重新解锁。'
+      }
+    } catch {
+      startupUnlockError = '系统无法读取本机免密凭据，请输入主密码解锁。'
     }
     createWindow()
     createTray()
@@ -931,20 +961,33 @@ ipcMain.handle('clipboard-history-action', async (event, action, payload = {}) =
     return { success: false, error: error.message }
   }
 })
-registerVaultHandler('inspectVault', 'vault-inspect', async () => {
+registerVaultHandler('inspectVault', 'vault-inspect', async (event) => {
+  const canRememberPassword = Boolean(event?.sender && event.sender === mainWindow?.webContents && appSettingsManager.canRememberPassword())
+  // 浏览器的检查接口保持不返回敏感数据，桌面刷新则复用已解锁会话。
+  if (event?.sender && event.sender === mainWindow?.webContents && vaultSession.getStatus().state === 'unlocked') {
+    return { state: 'unlocked', data: vaultSession.getData(), status: { ...vaultSession.getStatus(),
+      canRememberPassword, rememberPasswordEnabled: Boolean(appSettingsManager.readSettings().protectedPassword) } }
+  }
   const result = await fileManager.inspectVault()
   // 渲染层只需要状态来选择创建、迁移或解锁界面，不返回密文、文件路径等内部信息。
-  if (result.state === 'locked') return { state: 'locked' }
-  return result
+  if (result.state === 'locked') return { state: 'locked', canRememberPassword,
+    rememberPasswordEnabled: Boolean(appSettingsManager.readSettings().protectedPassword), error: startupUnlockError }
+  return { ...result, canRememberPassword }
 })
-registerVaultHandler('unlockVault', 'vault-unlock', async (event, password) => {
-  return await queueVaultMutation(() => vaultSession.unlock(password), false)
+registerVaultHandler('unlockVault', 'vault-unlock', async (event, password, remember = false) => {
+  return await queueVaultMutation(async () => {
+    const result = await vaultSession.unlock(password)
+    if (result.success) startupUnlockError = ''
+    return applyRememberPassword(result, password, remember, event)
+  }, false)
 })
-registerVaultHandler('createVault', 'vault-create', async (event, password) => {
-  return await queueVaultSetup(fileManager.createVault, password)
+registerVaultHandler('createVault', 'vault-create', async (event, password, remember = false) => {
+  const result = await queueVaultSetup(fileManager.createVault, password)
+  return applyRememberPassword(result, password, remember, event)
 })
-registerVaultHandler('migrateVault', 'vault-migrate', async (event, password) => {
-  return await queueVaultSetup(fileManager.migratePlaintextVault, password)
+registerVaultHandler('migrateVault', 'vault-migrate', async (event, password, remember = false) => {
+  const result = await queueVaultSetup(fileManager.migratePlaintextVault, password)
+  return applyRememberPassword(result, password, remember, event)
 })
 registerVaultHandler('lockVault', 'vault-lock', async (event, reason = 'manual') => {
   return await vaultSession.lock(reason)
@@ -957,7 +1000,43 @@ registerVaultHandler('setVaultIdleTimeout', 'vault-set-idle-timeout', (event, mi
   const saveResult = appSettingsManager.saveIdleTimeoutMinutes(minutes)
   if (!saveResult.success) return saveResult
   vaultSession.setIdleTimeoutMinutes(minutes)
-  return { success: true, status: vaultSession.getStatus() }
+  return { success: true, status: { ...vaultSession.getStatus(),
+    rememberPasswordEnabled: Boolean(appSettingsManager.readSettings().protectedPassword) } }
+})
+ipcMain.handle('vault-update-security', async (event, currentPassword, options = {}) => {
+  if (!event?.sender || event.sender !== mainWindow?.webContents) return { success: false, error: '请在桌面主窗口修改安全设置。' }
+  if (!options || !['keep', 'password', 'pin'].includes(options.credentialType) || typeof options.rememberPassword !== 'boolean') {
+    return { success: false, error: '无效的安全设置。' }
+  }
+  const newPassword = options.credentialType === 'keep' ? null : options.newPassword
+  const idleTimeoutMinutes = options.idleTimeoutMinutes ?? vaultSession.getStatus().idleTimeoutMinutes
+  if (!isValidIdleTimeoutMinutes(idleTimeoutMinutes)) return { success: false, error: '自动锁定时间必须是 1 到 1440 分钟，或选择不自动锁定。' }
+  if (options.credentialType === 'pin' && (typeof newPassword !== 'string' || !/^\d{6,}$/.test(newPassword))) {
+    return { success: false, error: 'PIN 必须是至少 6 位纯数字。' }
+  }
+  if (options.credentialType === 'password' && (typeof newPassword !== 'string' || newPassword.length < 12)) {
+    return { success: false, error: '主密码至少需要 12 个字符。' }
+  }
+  if (options.rememberPassword && !appSettingsManager.canRememberPassword()) return { success: false, error: '系统加密服务不可用，无法开启本机免密。' }
+  return await queueVaultMutation(async () => {
+    const result = await fileManager.changeMasterPassword(currentPassword, newPassword)
+    if (result.passwordChanged && !result.success) {
+      // 密码替换后若恰好锁定，撤销旧免密凭据，避免下次启动继续尝试旧密码。
+      appSettingsManager.saveIdleTimeoutMinutes(15)
+      vaultSession.setIdleTimeoutMinutes(15)
+    }
+    if (!result.success) return result
+    vaultSession.replaceData(result.data)
+    if (result.passwordChanged) browserBridge?.revokeSessions()
+    const updated = applyRememberPassword(result, newPassword ?? currentPassword, options.rememberPassword, event, idleTimeoutMinutes)
+    return { success: true, status: updated.status, warning: updated.warning }
+  })
+})
+ipcMain.handle('get-app-theme', () => appSettingsManager.readSettings().theme || 'secure')
+ipcMain.handle('set-app-theme', (event, theme) => {
+  if (event.sender !== mainWindow?.webContents) return { success: false, error: '请在桌面主窗口修改主题。' }
+  if (appSettingsManager.readSettings().theme === theme) return { success: true, theme }
+  return appSettingsManager.saveTheme(theme)
 })
 registerVaultHandler('copySecret', 'vault-copy-secret', (event, value, ttlMs = 30_000) => {
   if (vaultSession.getStatus().state !== 'unlocked') {
