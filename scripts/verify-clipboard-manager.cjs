@@ -6,6 +6,68 @@ const vm = require('vm')
 const { EventEmitter } = require('events')
 const { createRequire } = require('module')
 
+async function verifyClipboardBridgeReuse() {
+  // 仅替换进程边界，执行真实主进程逻辑，防止每次捕获或粘贴重新启动 .NET。
+  const children = []
+  const spawn = () => {
+    const child = new EventEmitter()
+    child.stdout = new EventEmitter()
+    child.stdout.setEncoding = () => {}
+    child.stdin = new EventEmitter()
+    child.requests = []
+    child.kill = () => { child.killed = true; child.emit('close') }
+    child.stdin.write = (line, callback) => {
+      const request = JSON.parse(line)
+      child.requests.push(request)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `${JSON.stringify({ requestId: request.requestId, result: { success: true, code: request.command } })}\n`)
+        callback?.()
+      })
+      return true
+    }
+    child.stdin.end = () => { child.emit('close') }
+    children.push(child)
+    queueMicrotask(() => child.stdout.emit('data', '{"ready":true}\n'))
+    return child
+  }
+  const filename = path.join(__dirname, '../electron/main.js')
+  const localRequire = createRequire(filename)
+  const context = vm.createContext({
+    require: name => name === 'electron'
+      ? { app: { isPackaged: false, requestSingleInstanceLock: () => false, quit() {} }, ipcMain: { handle() {}, on() {} } }
+      : name === 'child_process' ? { spawn } : localRequire(name),
+    __dirname: path.dirname(filename), process, Buffer, console, setTimeout, clearTimeout, setInterval, clearInterval,
+  })
+  vm.runInContext(fs.readFileSync(filename, 'utf8'), context)
+  try {
+    const captured = await vm.runInContext("runBridgeCommand('clipboard-capture-target')", context)
+    const pasted = await vm.runInContext("runBridgeCommand('clipboard-paste', {identity:{windowHandle:88}})", context)
+    assert.strictEqual(captured.success, true, '复用桥接必须正常返回目标捕获结果')
+    assert.strictEqual(pasted.success, true, '复用桥接必须正常返回粘贴结果')
+    assert.strictEqual(children.length, 1, '捕获与粘贴必须复用同一个原生进程')
+    // 并发请求按请求编号匹配结果，不能把采集结果误交给粘贴调用。
+    const results = await vm.runInContext("Promise.all([runBridgeCommand('clipboard-capture-target'), runBridgeCommand('clipboard-restore-target', {})])", context)
+    assert.strictEqual(results[0].code, 'clipboard-capture-target')
+    assert.strictEqual(results[1].code, 'clipboard-restore-target')
+    children[0].kill()
+    assert.strictEqual((await vm.runInContext("runBridgeCommand('clipboard-capture-target')", context)).success, true)
+    assert.strictEqual(children.length, 2, '桥接进程退出后，下一次请求应能重新启动')
+    children[1].stdin.write = () => true
+    const timedOut = await vm.runInContext("runBridgeCommand('clipboard-capture-target', undefined, 10)", context)
+    assert.strictEqual(timedOut.code, 'automation-timeout')
+    assert.strictEqual(children[1].killed, true, '超时必须终止进程，防止迟到的粘贴指令继续执行')
+    const cancelled = await vm.runInContext(`
+      const pendingStartup = runBridgeCommand('clipboard-restore-target', {})
+      clipboardPickerGeneration++
+      pendingStartup
+    `, context)
+    assert.strictEqual(cancelled.cancelled, true, '等待桥接启动时关闭或重新打开面板，必须取消旧指令')
+    assert.strictEqual(children[2].requests.length, 0, '已取消的指令不能在桥接就绪后继续发送')
+  } finally {
+    children.forEach(child => child.kill())
+  }
+}
+
 async function verifyPickerLifecycle() {
   // 执行真实主进程窗口逻辑，隔离系统剪贴板和原生按键，验证置顶与 Esc 不依赖页面事件冒泡。
   class PickerWindow extends EventEmitter {
@@ -81,6 +143,25 @@ async function verifyPickerLifecycle() {
     `, context)
     await vm.runInContext("pasteClipboardHistory('fixture')", context)
     assert.strictEqual(vm.runInContext('pastedWindow', context), 77, '粘贴必须使用更新后的输入位置')
+    await vm.runInContext('openClipboardPicker()', context)
+    picker.focused = false
+    vm.runInContext(`
+      let captureCount = 0
+      let finishCapture
+      runBridgeCommand = async command => {
+        if (command !== 'clipboard-capture-target') return {success:true}
+        captureCount++
+        return await new Promise(resolve => { finishCapture = () => resolve({success:true,pasteTarget:{identity:{windowHandle:66},focusedWindowHandle:66}}) })
+      }
+      void refreshClipboardTarget()
+      let pasteDone = false
+      const pendingPaste = pasteClipboardHistory('fixture').then(result => {pasteDone=true;return result})
+      finishCapture()
+    `, context)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.strictEqual(vm.runInContext('captureCount', context), 1, '粘贴应复用进行中的目标捕获，不得再发起第二次捕获')
+    assert.strictEqual(vm.runInContext('pasteDone', context), true, '捕获完成后应立即执行粘贴')
+    vm.runInContext("runBridgeCommand = async () => ({success:true})", context)
     await vm.runInContext('openClipboardPicker()', context)
     assert.strictEqual(registrations.has('Escape'), true)
     registrations.get('Escape')()
@@ -241,6 +322,7 @@ async function main() {
   restoredImages.clearHistory(true)
   assert.strictEqual(restoredImages.getHistory().items[0].id, imageId)
   history.dispose()
+  await verifyClipboardBridgeReuse()
   await verifyPickerLifecycle()
   console.log('clipboard manager verification passed')
 }

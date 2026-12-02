@@ -11,6 +11,43 @@ var jsonOptions = new JsonSerializerOptions
     PropertyNameCaseInsensitive = true,
 };
 
+if (args.Length == 1 && args[0] == "clipboard-server")
+{
+    // 仅通过父进程的标准输入输出复用剪贴板能力，不开放端口，也不在桥接内缓存历史内容。
+    var filler = new CredentialFiller(new ForegroundWindowInspector());
+    Console.WriteLine("{\"ready\":true}");
+    Console.Out.Flush();
+    string? line;
+    while ((line = Console.ReadLine()) is not null)
+    {
+        if (line.Length > 1024 * 1024) break;
+        long requestId = 0;
+        AutomationResult result;
+        try
+        {
+            using var request = JsonDocument.Parse(line);
+            requestId = request.RootElement.GetProperty("requestId").GetInt64();
+            var command = request.RootElement.GetProperty("command").GetString();
+            if (command == "clipboard-capture-target") result = filler.CaptureClipboardTarget();
+            else if (command is "clipboard-paste" or "clipboard-restore-target")
+            {
+                var target = request.RootElement.GetProperty("payload").Deserialize<ClipboardPasteTarget>(jsonOptions)
+                    ?? throw new InvalidDataException("Clipboard target is empty.");
+                // 每次粘贴仍执行原有窗口身份、权限及焦点校验，不能因进程复用而跳过。
+                result = command == "clipboard-paste" ? filler.PasteClipboard(target) : filler.RestoreClipboardTarget(target);
+            }
+            else result = new(false, "invalid-command");
+        }
+        catch
+        {
+            result = new(false, "clipboard-command-failed");
+        }
+        Console.WriteLine(JsonSerializer.Serialize(new { requestId, result }, jsonOptions));
+        Console.Out.Flush();
+    }
+    return;
+}
+
 if (args.Length == 1 && args[0] == "protect-token")
 {
     var token = await Console.In.ReadToEndAsync();

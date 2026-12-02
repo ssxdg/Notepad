@@ -48,6 +48,7 @@ let clipboardTargetTimer = null
 let clipboardTargetCapture = null
 let clipboardPickerGeneration = 0
 let clipboardEscapeRegistered = false
+let clipboardBridge = null
 let bridgeServer
 let browserBridge
 const browserVaultHandlers = {}
@@ -121,7 +122,85 @@ function getBridgeExecutablePath(command = '') {
     : path.join(process.resourcesPath, 'native-bridge/SafeVault.Bridge.exe')
 }
 
+function getClipboardBridge() {
+  if (clipboardBridge) return clipboardBridge
+  const localSdk = path.join(__dirname, '../tools/dotnet-sdk')
+  const child = spawn(getBridgeExecutablePath('clipboard-server'), ['clipboard-server'], {
+    stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+    env: isDev && fs.existsSync(localSdk)
+      ? { ...process.env, DOTNET_ROOT: localSdk, DOTNET_ROOT_X64: localSdk } : process.env,
+  })
+  let resolveReady
+  const bridge = { child, pending: new Map(), nextId: 0, output: '', closed: false, isReady: false,
+    ready: new Promise(resolve => { resolveReady = resolve }) }
+  clipboardBridge = bridge
+  // 进程启动只等待一次；操作超时从就绪后计算，避免发布版冷启动挤占粘贴时间。
+  const startupTimer = setTimeout(() => bridge.stop('automation-timeout'), 30_000)
+  bridge.stop = (code = 'bridge-unavailable') => {
+    if (bridge.closed) return
+    bridge.closed = true
+    clearTimeout(startupTimer)
+    resolveReady({ success: false, code })
+    for (const request of bridge.pending.values()) {
+      clearTimeout(request.timer)
+      request.resolve({ success: false, code })
+    }
+    bridge.pending.clear()
+    if (clipboardBridge === bridge) clipboardBridge = null
+    child.kill()
+  }
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    bridge.output += chunk
+    if (Buffer.byteLength(bridge.output, 'utf8') > 1024 * 1024) return bridge.stop('automation-response-too-large')
+    let index
+    while ((index = bridge.output.indexOf('\n')) !== -1) {
+      const line = bridge.output.slice(0, index)
+      bridge.output = bridge.output.slice(index + 1)
+      try {
+        const response = JSON.parse(line)
+        if (response.ready === true) {
+          bridge.isReady = true
+          clearTimeout(startupTimer)
+          resolveReady({ success: true })
+        } else {
+          const request = bridge.pending.get(response.requestId)
+          if (!request || typeof response.result?.success !== 'boolean') return bridge.stop('invalid-bridge-response')
+          bridge.pending.delete(response.requestId)
+          clearTimeout(request.timer)
+          request.resolve(response.result)
+        }
+      } catch { return bridge.stop('invalid-bridge-response') }
+    }
+  })
+  child.on('error', () => bridge.stop())
+  child.on('close', () => bridge.stop())
+  child.stdin.on('error', () => bridge.stop())
+  return bridge
+}
+
+function runClipboardBridgeCommand(command, payload, timeoutMs) {
+  const bridge = getClipboardBridge()
+  const generation = clipboardPickerGeneration
+  const sendRequest = ready => {
+    if (!ready.success || bridge.closed) return { success: false, code: ready.code || 'bridge-unavailable' }
+    if (generation !== clipboardPickerGeneration) return { success: false, cancelled: true }
+    return new Promise(resolve => {
+      const requestId = ++bridge.nextId
+      // 超时后销毁整个桥接，取消队列中的指令，防止用户关闭面板后迟到的按键仍被发送。
+      const timer = setTimeout(() => bridge.stop('automation-timeout'), timeoutMs)
+      bridge.pending.set(requestId, { resolve, timer })
+      bridge.child.stdin.write(`${JSON.stringify({ requestId, command, payload })}\n`, error => {
+        if (error) bridge.stop()
+      })
+    })
+  }
+  // 就绪后同步提交指令，保证粘贴请求在隐藏面板、释放其前台焦点之前进入原生队列。
+  return bridge.isReady ? sendRequest({ success: true }) : bridge.ready.then(sendRequest)
+}
+
 function runBridgeCommand(command, payload, timeoutMs = 5_000) {
+  if (command.startsWith('clipboard-')) return runClipboardBridgeCommand(command, payload, timeoutMs)
   return new Promise(resolve => {
     const executable = getBridgeExecutablePath(command)
     const localSdk = path.join(__dirname, '../tools/dotnet-sdk')
@@ -265,10 +344,9 @@ async function openClipboardPicker() {
   clipboardOpening = true
   const generation = ++clipboardPickerGeneration
   try {
-    // 弹窗显示前读取原前台窗口，避免把选择器自身当作粘贴目标。
-    const inspected = await runBridgeCommand('clipboard-capture-target', undefined, 2500)
-    clipboardTarget = inspected.pasteTarget || null
-    if (generation !== clipboardPickerGeneration || vaultSession.getStatus().state !== 'unlocked') return { success: false, cancelled: true }
+    // 原窗口捕获和首次页面加载并行；两者完成前不显示窗口，避免选择器抢走目标焦点。
+    const targetTask = runBridgeCommand('clipboard-capture-target', undefined, 2500)
+    let loadTask
     if (!clipboardWindow || clipboardWindow.isDestroyed()) {
       clipboardWindow = new BrowserWindow({
         width: 560, height: 680, minWidth: 420, minHeight: 480, show: false, frame: false, alwaysOnTop: true, skipTaskbar: true,
@@ -286,7 +364,7 @@ async function openClipboardPicker() {
       clipboardWindow.on('show', () => {
         clipboardWindow.setAlwaysOnTop(true, TOPMOST_WINDOW_LEVEL)
         stopClipboardTargetTracking()
-        clipboardTargetTimer = setInterval(() => { void refreshClipboardTarget() }, 180)
+        clipboardTargetTimer = setInterval(() => { if (!clipboardPasting) void refreshClipboardTarget() }, 180)
         // 用户点击浏览器后键盘焦点在浏览器，临时 Esc 仍可关闭置顶面板，隐藏后立即释放。
         clipboardEscapeRegistered = globalShortcut.register('Escape', () => { void closeClipboardPicker() })
       })
@@ -297,10 +375,12 @@ async function openClipboardPicker() {
         clipboardWindow.setFocusable(false)
         void refreshClipboardTarget()
       })
-      if (isDev) await clipboardWindow.loadURL('http://localhost:7331/#clipboard-picker')
-      else await clipboardWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'clipboard-picker' })
+      loadTask = isDev ? clipboardWindow.loadURL('http://localhost:7331/#clipboard-picker')
+        : clipboardWindow.loadFile(path.join(__dirname, '../dist/index.html'), { hash: 'clipboard-picker' })
     }
+    const [inspected] = await Promise.all([targetTask, loadTask])
     if (generation !== clipboardPickerGeneration || vaultSession.getStatus().state !== 'unlocked') return { success: false, cancelled: true }
+    clipboardTarget = inspected.pasteTarget || null
     clipboardWindow.webContents.send('clipboard-picker-shown')
     clipboardWindow.setFocusable(true)
     clipboardWindow.show()
@@ -320,13 +400,14 @@ async function pasteClipboardHistory(id) {
   clipboardPasting = true
   const generation = clipboardPickerGeneration
   try {
+    // 复用轮询中尚未完成的捕获，避免点击后连续等待两次原生调用。
     if (clipboardTargetCapture) await clipboardTargetCapture
-    await refreshClipboardTarget()
+    else await refreshClipboardTarget()
     if (generation !== clipboardPickerGeneration) return { success: false, cancelled: true }
     const target = clipboardTarget
     if (vaultSession.getStatus().state !== 'unlocked') return { success: false, error: '密码库已锁定，未执行粘贴。' }
     clipboardManager.copyHistory(id)
-    // 先从仍持有前台权限的进程启动桥接，再隐藏面板；反过来会让 Windows 拒绝恢复浏览器焦点。
+    // 复用已就绪的桥接恢复原输入位置，隐藏面板后仍由原生校验确认目标再发送按键。
     const pasteTask = target ? runBridgeCommand('clipboard-paste', target, 3500) : Promise.resolve(null)
     clipboardWindow?.hide()
     const result = await pasteTask
@@ -528,6 +609,8 @@ if (!gotTheLock) {
       idleTimeoutMinutes: appSettings.idleTimeoutMinutes,
       onStateChange: status => {
         if (status.state === 'locked') {
+          clipboardPickerGeneration++
+          clipboardBridge?.stop()
           browserBridge?.revokeSessions()
           clipboardManager.clearOwnedSecret()
           clipboardTarget = null
@@ -537,6 +620,7 @@ if (!gotTheLock) {
           gitSyncManager.cancelSync()
           if (!gitOperationRunning) gitSyncBusy = false
         }
+        if (status.state === 'unlocked') getClipboardBridge()
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('vault-status-changed', status)
         }
@@ -632,6 +716,8 @@ if (!gotTheLock) {
     }
     createWindow()
     createTray()
+    // 提前预热原生运行时，不让首次快捷键承担 .NET 进程冷启动开销。
+    getClipboardBridge()
     const shortcutResult = registerClipboardShortcut(clipboardManager.getHistory().shortcut || DEFAULT_HISTORY_SHORTCUT, false)
     if (!shortcutResult.success) clipboardError = shortcutResult.error
     if (!globalShortcut.register('CommandOrControl+Shift+L', () => void handleDesktopAutofill())) {
@@ -754,6 +840,7 @@ function finalizeAppQuit() {
     quitFallbackTimer = null
   }
   forceQuit = true
+  clipboardBridge?.stop()
   stopClipboardTargetTracking()
   clearInterval(clipboardPollTimer)
   clipboardManager?.dispose()
