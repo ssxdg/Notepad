@@ -831,7 +831,7 @@ function App() {
       const result = await window.electronAPI.listSyncSnapshots()
       if (epoch !== syncEpochRef.current) return
       if (!result.success) throw new Error(result.error)
-      setSyncDialog({ stage: 'history', snapshots: result.snapshots })
+      setSyncDialog({ stage: 'history', historySource: 'local', snapshots: result.snapshots, gitVersions: [], historyDepth: 50 })
     } catch (error) {
       if (epoch !== syncEpochRef.current) return
       releaseSync()
@@ -839,19 +839,40 @@ function App() {
     }
   }, [flushScheduledSave, releaseSync, showInfo])
 
-  const restoreSyncSnapshot = useCallback(async id => {
-    const epoch = syncEpochRef.current
-    setSyncDialog({ stage: 'working', message: '正在备份当前数据并恢复所选版本...' })
+  const loadGitVersions = useCallback(async (source = 'git', depth = 50) => {
+    const epoch = ++syncEpochRef.current
+    setSyncDialog(previous => ({ ...previous, historySource: source, historyLoading: source === 'git', historyError: null }))
+    if (source !== 'git') return
     try {
-      const result = await window.electronAPI.restoreSyncSnapshot(id)
+      if (!window.electronAPI.listGitVersions) throw new Error('请完整退出并重启应用，以加载 Git 历史版本接口。')
+      const result = await window.electronAPI.listGitVersions(depth)
       if (epoch !== syncEpochRef.current) return
       if (!result.success) throw new Error(result.error)
+      setSyncDialog(previous => ({ ...previous, gitVersions: result.versions, hasMore: result.hasMore, historyDepth: result.depth, historyLoading: false }))
+    } catch (error) {
+      if (epoch === syncEpochRef.current) setSyncDialog(previous => ({ ...previous, historyLoading: false, historyError: error.message }))
+    }
+  }, [])
+
+  const restoreSyncSnapshot = useCallback(async (id, source = 'local', password) => {
+    const epoch = syncEpochRef.current
+    let waitingForPassword = false
+    setSyncDialog({ stage: 'working', message: '正在备份当前数据并恢复所选版本...' })
+    try {
+      const result = await window.electronAPI.restoreSyncSnapshot(id, { source, password })
+      if (epoch !== syncEpochRef.current) return
       applySyncedData(result.data)
-      setGitSyncFeedback({ type: 'success', text: '备份已恢复到本地，尚未上传。请检查数据后同步。' })
+      if (result.needsPassword) {
+        waitingForPassword = true
+        setSyncDialog({ stage: 'password', mode: 'restore', restoreId: id, historySource: source, message: result.error })
+        return
+      }
+      if (!result.success) throw new Error(result.error)
+      setGitSyncFeedback({ type: 'success', text: source === 'git' ? `Git 版本 ${id.slice(0, 12)} 已恢复到本地，尚未上传。请检查数据后同步，上传将生成新版本。` : '备份已恢复到本地，尚未上传。请检查数据后同步。' })
     } catch (error) {
       if (epoch !== syncEpochRef.current) return
       showInfo({ type: 'error', title: '恢复失败', message: error.message })
-    } finally { if (epoch === syncEpochRef.current) releaseSync() }
+    } finally { if (epoch === syncEpochRef.current && !waitingForPassword) releaseSync() }
   }, [applySyncedData, releaseSync, showInfo])
 
   const requestImport = useCallback(() => {
@@ -1059,11 +1080,16 @@ function App() {
         onResolve={resolutions => completeSync(syncDialog.token, resolutions)}
         onPassword={password => {
           const mode = syncDialog.mode
+          if (mode === 'restore') {
+            restoreSyncSnapshot(syncDialog.restoreId, syncDialog.historySource, password)
+            return
+          }
           gitSyncInFlightRef.current = false
           syncWriteBlockedRef.current = false
           runSync(mode, password)
         }}
         onRestore={restoreSyncSnapshot}
+        onHistorySource={loadGitVersions}
       />}
       <AppDialog dialog={dialog} onClose={closeDialog} onConfirm={confirmDialog} />
       {isSecuritySettingsOpen && <VaultSecuritySettings

@@ -1252,14 +1252,22 @@ ipcMain.handle('git-sync-snapshots', async () => {
   if (vaultSession.getStatus().state !== 'unlocked') return { success: false, error: '密码库尚未解锁。' }
   return await gitSyncManager.listSnapshots()
 })
-ipcMain.handle('git-sync-restore', async (event, id) => {
+ipcMain.handle('git-sync-versions', async (event, depth) => {
+  if (vaultSession.getStatus().state !== 'unlocked') return { success: false, error: '密码库尚未解锁。' }
+  if (gitSyncBusy) return { success: false, error: '请先完成或取消同步。' }
+  return await gitSyncManager.listGitVersions(depth)
+})
+ipcMain.handle('git-sync-restore', async (event, id, options = {}) => {
   if (gitSyncBusy) return { success: false, error: '请先完成或取消同步。' }
   gitSyncBusy = true
   gitOperationRunning = true
   try {
     await vaultMutationTail
     await vaultSession.requireData()
-    return await gitSyncManager.restoreSnapshot(id)
+    if (!['local', 'git'].includes(options.source || 'local')) throw new Error('恢复来源无效。')
+    return options.source === 'git'
+      ? await gitSyncManager.restoreGitVersion(id, options.password)
+      : await gitSyncManager.restoreSnapshot(id)
   } catch (error) { return { success: false, error: error.message } }
   finally { gitOperationRunning = false; gitSyncBusy = false }
 })

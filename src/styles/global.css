@@ -1213,6 +1213,10 @@ body {
 .sync-manual-editor p { color: var(--text-muted); margin-bottom: 8px; }
 .sync-manual-editor .ql-container { height: 220px; }
 .sync-snapshot-select { width: 100%; }
+/* 历史来源和刷新操作可换行，完整提交号在窄窗口内显示并允许复制。 */
+.sync-history-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; }
+.sync-history-more { margin-top: 12px; }
+.sync-version-id { overflow-wrap: anywhere; user-select: text; }
 @media (max-width: 700px) {
   .sync-versions { grid-template-columns: minmax(0, 1fr); }
   .sync-conflict { padding: 10px; }
