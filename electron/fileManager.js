@@ -372,6 +372,8 @@ function getDefaultManager() {
 
 module.exports = {
   createFileManager,
+  // 主进程使用默认实例，取消操作也必须转发，才能清理尚未确认的导入。
+  cancelImport: (...args) => getDefaultManager().cancelImport(...args),
   inspectVault: (...args) => getDefaultManager().inspectVault(...args),
   createVault: (...args) => getDefaultManager().createVault(...args),
   unlockVault: (...args) => getDefaultManager().unlockVault(...args),

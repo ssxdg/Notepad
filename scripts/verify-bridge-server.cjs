@@ -167,12 +167,12 @@ async function main() {
   try {
     const configPath = path.join(configDirectory, 'bridge.json')
     const appPath = 'C:\\Program Files\\SafeVault\\SafeVault.exe'
-    writeBridgeConfig({
+    await writeBridgeConfig({
       pipeName: first.pipeName,
       sessionToken: first.sessionToken,
       appPath,
       configPath,
-      protectToken: token => `protected:${token.length}`,
+      protectToken: async token => `protected:${token.length}`,
     })
     const configRaw = await fs.readFile(configPath, 'utf8')
     const config = JSON.parse(configRaw)
@@ -181,7 +181,7 @@ async function main() {
     assert.strictEqual(config.protectedToken, `protected:${first.sessionToken.length}`)
     assert.strictEqual(configRaw.includes(first.sessionToken), false)
 
-    writeBridgeConfig({
+    await writeBridgeConfig({
       pipeName: first.pipeName,
       sessionToken: first.sessionToken,
       appPath,
@@ -192,6 +192,13 @@ async function main() {
     const protectedBytes = Buffer.from(protectedConfig.protectedToken, 'base64')
     assert.strictEqual(protectedBytes.subarray(0, 4).toString('hex'), '01000000')
     assert.strictEqual(protectedConfig.protectedToken.includes(first.sessionToken), false)
+    // 桥接程序不可用时必须报告失败，且不能覆盖上一次可用的加密配置。
+    const savedConfig = await fs.readFile(configPath, 'utf8')
+    await assert.rejects(writeBridgeConfig({
+      pipeName: first.pipeName, sessionToken: first.sessionToken, configPath,
+      bridgePath: path.join(configDirectory, 'missing-bridge.exe'),
+    }), /Bridge/)
+    assert.strictEqual(await fs.readFile(configPath, 'utf8'), savedConfig)
   } finally {
     await fs.rm(configDirectory, { recursive: true, force: true })
   }

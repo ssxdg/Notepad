@@ -1194,8 +1194,19 @@ body {
 /* 同步弹窗局部适配：小窗口上下排列，正文可选择复制，长内容留在面板内滚动。 */
 .git-sync-buttons { display: inline-flex; gap: 2px; }
 .git-sync-dialog .ant-modal-body { max-height: 65vh; overflow: auto; }
-.sync-progress { text-align: center; padding: 36px 12px; }
-.sync-progress p, .sync-help { margin: 16px 0; color: var(--text-muted); }
+.sync-progress { padding: 12px 0; }
+.sync-help { margin: 16px 0; color: var(--text-muted); }
+/* 流程信息允许复制并随窗口换行，计时不依赖 Git 是否持续输出。 */
+.sync-progress-heading, .sync-step-heading, .sync-step-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.sync-progress-heading > span, .sync-step-heading > span { margin-left: auto; font-variant-numeric: tabular-nums; }
+.sync-progress-steps { list-style: none; margin: 0; padding: 0; max-height: 38vh; overflow: auto; user-select: text; }
+.sync-step { border-left: 3px solid var(--border); padding: 10px 12px; margin: 8px 0; background: var(--input-bg); border-radius: 4px; overflow-wrap: anywhere; }
+.sync-step-running { border-left-color: var(--accent); }
+.sync-step-success { border-left-color: var(--accent); }
+.sync-step-error { border-left-color: var(--danger); }
+.sync-step-meta, .sync-step-detail { color: var(--text-muted); margin-top: 6px; font-size: 12px; }
+.sync-step-error .sync-step-detail { color: var(--danger); }
+.sync-step-meta code { font-family: Consolas, monospace; }
 /* 批量操作和分页始终位于列表前，窄窗口自动换行。 */
 .sync-conflict-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-top: 16px; }
 .sync-conflict { margin-top: 20px; padding: 16px; border: 1px solid var(--border); border-radius: 8px; }

@@ -66,7 +66,13 @@ contextBridge.exposeInMainWorld('electronAPI', {
   saveGitSyncSettings: (settings) => ipcRenderer.invoke('git-sync-save-settings', settings),
   testGitConnection: () => ipcRenderer.invoke('git-sync-test-connection'),
   prepareGitSync: options => ipcRenderer.invoke('git-sync-prepare', options),
-  completeGitSync: (token, resolutions) => ipcRenderer.invoke('git-sync-complete', token, resolutions),
+  completeGitSync: (token, resolutions, requestId, confirmBaseline) => ipcRenderer.invoke('git-sync-complete', token, resolutions, requestId, confirmBaseline),
+  // 返回清理函数，避免热更新或重新挂载时重复接收进度。
+  onGitSyncProgress: callback => {
+    const listener = (event, progress) => callback(progress)
+    ipcRenderer.on('git-sync-progress', listener)
+    return () => ipcRenderer.removeListener('git-sync-progress', listener)
+  },
   cancelGitSync: () => ipcRenderer.invoke('git-sync-cancel'),
   listSyncSnapshots: () => ipcRenderer.invoke('git-sync-snapshots'),
   listGitVersions: depth => ipcRenderer.invoke('git-sync-versions', depth),

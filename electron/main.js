@@ -695,12 +695,16 @@ if (!gotTheLock) {
           return { success: true }
         }),
       })
-      writeBridgeConfig({
+      // 插件桥接在后台初始化，冷启动或超时不能拖住主窗口和 Git 同步。
+      void writeBridgeConfig({
         ...bridgeServer,
         appPath: isDev ? null : process.execPath,
         bridgePath: getBridgeExecutablePath(),
+      }).then(() => {
+        if (!forceQuit) return bridgeServer.start()
+      }).catch(error => {
+        console.error(`SafeVault Bridge 服务启动失败：${error.message}`)
       })
-      await bridgeServer.start()
     } catch (error) {
       console.error(`SafeVault Bridge 服务启动失败：${error.message}`)
     }
@@ -1208,6 +1212,14 @@ ipcMain.handle('git-sync-test-connection', async () => {
   if (vaultSession.getStatus().state !== 'unlocked') return { success: false, error: '密码库尚未解锁。' }
   return await gitSyncManager.testConnection()
 })
+// 请求标识隔离重试和旧任务的通知；进度仅发送到发起操作的窗口。
+function createGitProgressReporter(event, requestId) {
+  return update => {
+    if (typeof requestId !== 'string' || requestId.length > 128 || event.sender.isDestroyed()) return
+    try { event.sender.send('git-sync-progress', { ...update, requestId }) } catch {}
+  }
+}
+
 // 渲染层只提交逐条选择，读取、合并和落盘统一由主进程处理。
 ipcMain.handle('git-sync-prepare', async (event, options = {}) => {
   if (gitSyncBusy) return { success: false, error: '已有同步任务，请先完成或取消。' }
@@ -1215,8 +1227,13 @@ ipcMain.handle('git-sync-prepare', async (event, options = {}) => {
   gitOperationRunning = true
   let prepared = false
   try {
+    const onProgress = createGitProgressReporter(event, options.requestId)
+    const startedAt = Date.now()
+    const waitingStep = { id: 'wait-local-save', label: '等待本地保存队列', startedAt }
+    onProgress({ ...waitingStep, status: 'running', updatedAt: startedAt })
     await vaultMutationTail
     await vaultSession.requireData()
+    onProgress({ ...waitingStep, status: 'success', endedAt: Date.now(), updatedAt: Date.now() })
     let importData
     if (options.mode === 'import') {
       // 是否免二次验证由主进程设置决定，不能信任渲染层传入的标志。
@@ -1224,7 +1241,7 @@ ipcMain.handle('git-sync-prepare', async (event, options = {}) => {
       if (!imported.success) return imported
       importData = imported.data
     }
-    const result = await gitSyncManager.prepareSync({ mode: options.mode, password: options.password, importData })
+    const result = await gitSyncManager.prepareSync({ mode: options.mode, password: options.password, importData, onProgress })
     prepared = result.success
     return result
   } catch (error) { return { success: false, error: error.message } }
@@ -1233,12 +1250,12 @@ ipcMain.handle('git-sync-prepare', async (event, options = {}) => {
     if (!prepared) gitSyncBusy = false
   }
 })
-ipcMain.handle('git-sync-complete', async (event, token, resolutions) => {
+ipcMain.handle('git-sync-complete', async (event, token, resolutions, requestId, confirmBaseline) => {
   if (!gitSyncBusy || gitOperationRunning) return { success: false, error: '没有待确认的同步任务。' }
   gitOperationRunning = true
   try {
     await vaultSession.requireData()
-    return await gitSyncManager.completeSync(token, resolutions)
+    return await gitSyncManager.completeSync(token, resolutions, createGitProgressReporter(event, requestId), confirmBaseline === true)
   } catch (error) { return { success: false, error: error.message } }
   finally { gitOperationRunning = false; gitSyncBusy = false }
 })

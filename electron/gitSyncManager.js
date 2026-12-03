@@ -10,17 +10,17 @@ const { mergeVaultData, mergeVaultWriteData, contentEqual } = require('./vaultMe
 const VAULT_FILE = 'safe_vault.json'
 
 // 数据版本从远端接续递增末位；失败推送不占号，无编号历史从 v1.0.1 开始。
-async function createCommitMessage(clonePath, env, head) {
+async function createCommitMessage(clonePath, env, head, git = runGit) {
   // 兼容已有 vN 标题，后续统一输出 v1.0.N；有三段版本时保留其主、次版本。
   const versionPattern = /^v(?:(0|[1-9]\d*)\.(0|[1-9]\d*)\.)?(0|[1-9]\d*)_/m
   let matched
   if (head) {
-    let messages = await runGit(['-C', clonePath, 'log', '--format=%s', head], { env, maxOutputLength: 2_000_000 })
+    let messages = await git(['-C', clonePath, 'log', '--format=%s', head], { env, maxOutputLength: 2_000_000 })
     matched = messages.match(versionPattern)
     // README 等普通提交可能位于上传记录之后，仅在缺少编号时按需补取历史元数据。
-    while (!matched && await runGit(['-C', clonePath, 'rev-parse', '--is-shallow-repository'], { env }) === 'true') {
-      await runGit(['-C', clonePath, 'fetch', '--deepen', '50', '--filter=blob:none', '--no-tags', 'origin'], { env })
-      messages = await runGit(['-C', clonePath, 'log', '--format=%s', head], { env, maxOutputLength: 2_000_000 })
+    while (!matched && await git(['-C', clonePath, 'rev-parse', '--is-shallow-repository'], { env }) === 'true') {
+      await git(['-C', clonePath, 'fetch', '--deepen', '50', '--filter=blob:none', '--no-tags', 'origin'], { env })
+      messages = await git(['-C', clonePath, 'log', '--format=%s', head], { env, maxOutputLength: 2_000_000 })
       matched = messages.match(versionPattern)
     }
   }
@@ -45,15 +45,54 @@ function validateRemoteUrl(value, allowLocalRemote = false) {
   throw new Error('仓库地址仅支持 HTTPS 或 SSH。')
 }
 
-function runGit(args, { cwd, env, timeoutMs = 60_000, maxOutputLength = 100_000 } = {}) {
-  return new Promise((resolve, reject) => {
+// 流程通知仅包含步骤和计时，不传仓库凭据、命令参数或密码库内容。
+async function runStep(label, action, onProgress, metadata = {}) {
+  const id = randomUUID()
+  const startedAt = Date.now()
+  const report = update => {
+    // 监听窗口关闭或通知失败不能改变同步事务的结果。
+    try { onProgress?.({ id, label, startedAt, ...metadata, updatedAt: Date.now(), ...update }) } catch {}
+  }
+  report({ status: 'running' })
+  try {
+    const result = await action(report)
+    report({ status: 'success', endedAt: Date.now(), elapsedMs: Date.now() - startedAt })
+    return result
+  } catch (error) {
+    report({ status: 'error', endedAt: Date.now(), elapsedMs: Date.now() - startedAt, detail: '此步骤失败，请查看同步结果。' })
+    throw error
+  }
+}
+
+function runGit(args, { cwd, env, timeoutMs = 60_000, maxOutputLength = 100_000, onProgress } = {}) {
+  const labels = { clone: '下载远端仓库', 'ls-remote': '查询远端版本', fetch: '获取 Git 历史', push: '上传加密数据',
+    log: '读取 Git 提交记录', 'rev-parse': '读取 Git 版本标识', 'symbolic-ref': '确认上传分支', add: '暂存加密文件', commit: '创建新版本', checkout: '读取指定版本文件', status: '检查文件变化' }
+  const command = args.find(value => Object.hasOwn(labels, value))
+  return runStep(labels[command] || '执行 Git 命令', report => new Promise((resolve, reject) => {
     const child = spawn('git', args, { cwd, env, windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'pipe'] })
+    report({ status: 'running', pid: child.pid })
     let stdout = ''
     let stderr = ''
     let timedOut = false
-    const timer = setTimeout(() => { timedOut = true; child.kill() }, timeoutMs)
+    const timer = setTimeout(() => {
+      timedOut = true
+      report({ status: 'running', timedOut: true, detail: `已超过 ${timeoutMs / 1000} 秒，正在终止 Git 进程并等待退出。` })
+      child.kill()
+    }, timeoutMs)
     child.stdout.on('data', chunk => { stdout += chunk.toString(); if (stdout.length > maxOutputLength) child.kill() })
-    child.stderr.on('data', chunk => { stderr += chunk.toString(); if (stderr.length > 100_000) child.kill() })
+    let lastProgressAt = 0
+    child.stderr.on('data', chunk => {
+      stderr += chunk.toString()
+      if (stderr.length > 100_000) child.kill()
+      // 仅提取 Git 传输进度中的数字，避免把可能带地址或令牌的原始输出发往界面。
+      const matches = [...stderr.slice(-2000).matchAll(/(Counting objects|Compressing objects|Receiving objects|Resolving deltas|Writing objects):\s*(\d+)%\s*\((\d+)\/(\d+)\)/g)]
+      const latest = matches.at(-1)
+      if (latest && (Date.now() - lastProgressAt >= 200 || latest[2] === '100')) {
+        const phases = { 'Counting objects': '统计对象', 'Compressing objects': '压缩对象', 'Receiving objects': '下载对象', 'Resolving deltas': '处理差异', 'Writing objects': '上传对象' }
+        lastProgressAt = Date.now()
+        report({ status: 'running', detail: `${phases[latest[1]]} ${latest[2]}%（${latest[3]}/${latest[4]}）` })
+      }
+    })
     child.on('error', error => {
       clearTimeout(timer)
       reject(new Error(error.code === 'ENOENT' ? '未找到 Git，请安装 Git 并确保 git 命令在 PATH 中。' : error.message))
@@ -66,7 +105,7 @@ function runGit(args, { cwd, env, timeoutMs = 60_000, maxOutputLength = 100_000 
         reject(new Error(env?.SAFEVAULT_GIT_SECRET ? message.replaceAll(env.SAFEVAULT_GIT_SECRET, '[已隐藏]') : message))
       }
     })
-  })
+  }), onProgress, { command: `git ${command || 'command'}`, timeoutMs })
 }
 
 function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = false, vault } = {}) {
@@ -135,12 +174,17 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
     } catch (error) { return { success: false, error: error.message } }
   }
 
-  async function withClone(action, { reuseBaseline = false, headOnly = false, historyDepth = 1, metadataOnly = false } = {}) {
-    const settings = await readSettings()
+  async function withClone(action, { reuseBaseline = false, headOnly = false, historyDepth = 1, metadataOnly = false, onProgress, password } = {}) {
+    const git = (args, options = {}) => {
+      const index = args.findIndex(value => ['clone', 'fetch', 'push'].includes(value))
+      const commandArgs = onProgress && index >= 0 ? [...args.slice(0, index + 1), '--progress', ...args.slice(index + 1)] : args
+      return runGit(commandArgs, { ...options, onProgress })
+    }
+    const settings = await runStep('读取同步配置', readSettings, onProgress)
     if (!settings) throw new Error('请先配置 Git 仓库。')
     const authMode = validateRemoteUrl(settings.remoteUrl, allowLocalRemote)
     if (settings.authMode !== authMode) throw new Error('Git 仓库配置无效。')
-    const workRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'safevault-sync-'))
+    const workRoot = await runStep('准备临时工作目录', () => fs.mkdtemp(path.join(os.tmpdir(), 'safevault-sync-')), onProgress)
     const clonePath = path.join(workRoot, 'repository')
     const env = {
       ...process.env,
@@ -165,25 +209,25 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
         // SSH 使用本机已配置的密钥和 ssh-agent；禁止弹出无法由应用接管的交互提示。
         env.GIT_SSH_COMMAND = 'ssh -o BatchMode=yes'
       }
-      const base = reuseBaseline ? await readBaseline(settings.remoteUrl) : null
+      const base = reuseBaseline ? await runStep('读取加密同步基线', () => readBaseline(settings.remoteUrl, password), onProgress) : null
       let head = null
       let needsClone = !headOnly
       if (headOnly || base) {
         // 只查询远端版本；与已验证的加密基线一致时，不重复下载整个密码库。
-        const refs = await runGit(['ls-remote', '--', settings.remoteUrl, 'HEAD'], { env })
+        const refs = await git(['ls-remote', '--', settings.remoteUrl, 'HEAD'], { env })
         head = refs.match(/^([a-f0-9]{40,64})\s+HEAD$/m)?.[1] || null
         needsClone = !headOnly && (!head || base?.commit !== head)
       }
       if (needsClone) {
         // 版本变化或没有基线时仅下载最新提交，继续沿用原有合并与覆盖保护。
         const cloneOptions = metadataOnly ? ['--filter=blob:none', '--no-checkout'] : []
-        await runGit(['-c', 'credential.helper=', 'clone', '--depth', String(historyDepth), '--single-branch', '--no-tags', ...cloneOptions, '--', settings.remoteUrl, clonePath], { env })
-        head = await runGit(['-C', clonePath, 'rev-parse', '--verify', 'HEAD'], { env }).catch(() => null)
+        await git(['-c', 'credential.helper=', 'clone', '--depth', String(historyDepth), '--single-branch', '--no-tags', ...cloneOptions, '--', settings.remoteUrl, clonePath], { env })
+        head = await git(['-C', clonePath, 'rev-parse', '--verify', 'HEAD'], { env }).catch(() => null)
       }
-      const result = await action({ settings, clonePath: needsClone ? clonePath : null, env, head, base })
+      const result = await action({ settings, clonePath: needsClone ? clonePath : null, env, head, base, git })
       return result
     } finally {
-      await fs.rm(workRoot, { recursive: true, force: true })
+      await runStep('清理临时工作目录', () => fs.rm(workRoot, { recursive: true, force: true }), onProgress)
     }
   }
 
@@ -212,12 +256,12 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
         if (!stat.isFile()) throw new Error('远端密码库文件无效。')
         const envelope = JSON.parse(await fs.readFile(vaultPath, 'utf8'))
         if (!isVaultEnvelope(envelope)) throw new Error('远端文件不是 SafeVault 加密密码库。')
-        const data = normalizeData(await decryptVault(envelope, password))
+        const data = normalizeData(await decryptSyncData(envelope, password))
         // UI 合并并保存成功后才确认同步版本，避免导入失败却允许覆盖远端。
         pendingPull = { commit: head, remoteUrl: settings.remoteUrl }
         return { success: true, data, commit: head }
       })
-    } catch (error) { return { success: false, error: error.message } }
+    } catch (error) { return { success: false, error: error.message, needsPassword: Boolean(error.needsPassword) } }
   }
 
   async function confirmPull(commit) {
@@ -277,13 +321,34 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
     await fs.rename(`${file}.tmp`, file)
   }
 
-  async function readBaseline(remoteUrl) {
+  // PIN 与密码都是解密凭据：先尝试已解锁的本机会话，再尝试本次输入，命中任意一种即可。
+  async function decryptSyncData(envelope, password, label = '远端密码库') {
+    if (vault?.decrypt) {
+      try { return await vault.decrypt(envelope) } catch {}
+    }
+    if (typeof password === 'string' && password.length > 0) {
+      try { return await decryptVault(envelope, password) } catch {}
+    }
+    const error = new Error(`${label}无法用本地 PIN / 密码或本次输入解密，请输入该文件使用的密码或 PIN 后重试。`)
+    error.needsPassword = true
+    throw error
+  }
+
+  async function readBaseline(remoteUrl, password) {
+    let raw
     try {
-      const data = await vault.decrypt(JSON.parse(await fs.readFile(baselineFile, 'utf8')))
-      return data.remoteUrl === remoteUrl ? data : null
+      raw = await fs.readFile(baselineFile, 'utf8')
     } catch (error) {
       if (error.code === 'ENOENT') return null
       throw new Error(`同步基线读取失败，已停止同步：${error.message}`)
+    }
+    try {
+      const data = await decryptSyncData(JSON.parse(raw), password, '同步基线')
+      if (!data || typeof data !== 'object' || !data.data) throw new Error('同步基线格式无效。')
+      return data.remoteUrl === remoteUrl ? data : null
+    } catch {
+      // 主密码变更或基线损坏时不再信任缓存，也不删除原文件；完整比较后必须单独确认重建。
+      return { unavailable: true }
     }
   }
 
@@ -301,19 +366,23 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
   }
 
   // 准备阶段只读取和计算，不写本地数据、不推进基线，取消冲突处理不会改变数据。
-  async function prepareSync({ mode = 'sync', password, importData } = {}) {
+  async function prepareSync({ mode = 'sync', password, importData, onProgress } = {}) {
     const ticket = ++generation
     pendingSync = null
     try {
       if (!vault || !['sync', 'pull', 'push', 'import'].includes(mode)) throw new Error('同步方式无效。')
-      const local = structuredClone(await vault.getData())
+      const local = await runStep('读取本地数据', async () => structuredClone(await vault.getData()), onProgress)
       let state
       if (mode === 'import') {
         if (!importData) throw new Error('没有可导入的数据。')
         state = { remote: { ...normalizeData(importData), syncTombstones: [] }, base: null, head: null }
       } else {
         state = await withClone(async ({ settings, clonePath, head, base: cachedBase }) => {
-          const base = cachedBase || await readBaseline(settings.remoteUrl)
+          const baseline = cachedBase || await runStep('读取加密同步基线', () => readBaseline(settings.remoteUrl, password), onProgress)
+          const base = baseline?.unavailable ? null : baseline
+          const baselineWarning = baseline?.unavailable
+            ? '本机同步基线无法解密或已损坏，可能使用了旧主密码。已重新下载远端并完整比较；缺少共同基线的差异需要逐项确认。确认前不会改写本地数据、远端数据或原基线。'
+            : undefined
           if (mode !== 'pull' && base?.restorePending && base.commit !== head) {
             throw new Error('远端在恢复后已更新，请重新选择 Git 版本恢复并检查后再上传。')
           }
@@ -329,38 +398,32 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
             if (base) throw new Error('远端密码库已被删除，请核对仓库后再同步。')
           }
           let remote = null
-          if (envelope) {
+          if (envelope) await runStep('解密远端数据', async () => {
             if (!isVaultEnvelope(envelope)) throw new Error('远端不是有效的加密密码库。')
-            try { remote = normalizeData(await vault.decrypt(envelope)) } catch {
-              if (!password) {
-                const error = new Error('远端密码库无法用当前主密码解密，请输入远端主密码。')
-                error.needsPassword = true
-                throw error
-              }
-              remote = normalizeData(await decryptVault(envelope, password))
-            }
-          }
+            remote = normalizeData(await decryptSyncData(envelope, password))
+          }, onProgress)
           if (mode === 'pull' && !remote) throw new Error('远端还没有密码库，请先上传。')
           if (mode === 'push' && remote && base?.commit !== head) throw new Error('远端版本尚未合并，请使用“立即同步”。')
-          return { remote, base, head, remoteUrl: settings.remoteUrl }
-        }, { reuseBaseline: mode !== 'pull' })
+          return { remote, base, head, remoteUrl: settings.remoteUrl, baselineWarning }
+        }, { reuseBaseline: mode !== 'pull', onProgress, password })
       }
       if (ticket !== generation) throw new Error('同步已取消或密码库已锁定。')
       if (!contentEqual(local, await vault.getData())) throw new Error('本地数据已变化，请重新同步。')
       const remote = state.remote || { tabs: [], notepads: [] }
       // 指定历史版本恢复属于主动替换，远端未再变化时按恢复后的本地数据生成新版本。
-      const result = state.base?.restorePending && mode !== 'pull' ? mergeVaultData(local, local, local)
-        : mode === 'push' ? mergeVaultWriteData(local, remote, state.base?.data) : mergeVaultData(local, remote, state.base?.data)
+      const result = await runStep('比较本地与远端差异', () => state.base?.restorePending && mode !== 'pull' ? mergeVaultData(local, local, local)
+        : mode === 'push' ? mergeVaultWriteData(local, remote, state.base?.data) : mergeVaultData(local, remote, state.base?.data), onProgress)
       const token = randomUUID()
       pendingSync = { ...state, local, mode, token, generation: ticket, remote }
-      return { success: true, token, conflicts: result.conflicts, stats: result.stats }
+      return { success: true, token, conflicts: result.conflicts, stats: result.stats, baselineWarning: state.baselineWarning }
     } catch (error) { return { success: false, error: error.message, needsPassword: Boolean(error.needsPassword) } }
   }
 
-  async function completeSync(token, resolutions = {}) {
+  async function completeSync(token, resolutions = {}, onProgress, confirmBaseline = false) {
     const pending = pendingSync
     try {
       if (!pending || pending.token !== token || pending.generation !== generation) throw new Error('同步已取消或过期，请重新同步。')
+      if (pending.baselineWarning && confirmBaseline !== true) return { success: false, error: '请先确认完整比较结果，再重建同步基线。' }
       if (!contentEqual(await vault.getData(), pending.local)) throw new Error('本地数据已变化，已停止覆盖，请重新同步。')
       const result = pending.base?.restorePending && pending.mode !== 'pull' ? mergeVaultData(pending.local, pending.local, pending.local)
         : pending.mode === 'push' ? mergeVaultWriteData(pending.local, pending.remote, pending.base?.data)
@@ -370,41 +433,45 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
       const saveLocal = async () => {
         if (pending.generation !== generation) throw new Error('同步已取消或密码库已锁定。')
         if (!contentEqual(merged, pending.local)) {
-          await snapshot(pending.local, pending.mode === 'import' ? '文件导入前' : 'Git 同步前')
+          await runStep('创建并验证加密备份', () => snapshot(pending.local, pending.mode === 'import' ? '文件导入前' : 'Git 同步前'), onProgress)
           if (pending.generation !== generation) throw new Error('同步已取消或密码库已锁定。')
           if (!contentEqual(await vault.getData(), pending.local)) throw new Error('本地数据已变化，已停止覆盖。')
-          const saved = await vault.saveData(merged)
-          if (!saved.success) throw new Error(saved.error || '本地数据保存失败。')
+          await runStep('保存本地合并结果', async () => {
+            const saved = await vault.saveData(merged)
+            if (!saved.success) throw new Error(saved.error || '本地数据保存失败。')
+          }, onProgress)
         }
       }
       let uploaded = false
       // 无需上传时只复核远端版本，仍在校验通过后才备份和保存本地数据。
       const needsUpload = pending.mode !== 'pull' && (pending.base?.restorePending || !contentEqual(syncContent(merged), syncContent(pending.remote)))
       if (pending.mode === 'import') await saveLocal()
-      else await withClone(async ({ settings, clonePath, env, head }) => {
+      else await withClone(async ({ settings, clonePath, env, head, git }) => {
         if (settings.remoteUrl !== pending.remoteUrl || head !== pending.head) {
           throw new Error('远端已再次更新，请重新同步；本次未覆盖本地或远端数据。')
         }
         await saveLocal()
         let commit = head
         if (needsUpload) {
-          const envelope = await vault.encrypt(merged)
-          const branch = await runGit(['-C', clonePath, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { env })
+          const envelope = await runStep('加密待上传数据', () => vault.encrypt(merged), onProgress)
+          const branch = await git(['-C', clonePath, 'symbolic-ref', '--quiet', '--short', 'HEAD'], { env })
           if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(branch)) throw new Error('远端分支名称无效。')
           await fs.writeFile(path.join(clonePath, VAULT_FILE), JSON.stringify(envelope, null, 2), 'utf8')
-          await runGit(['-C', clonePath, 'add', '--', VAULT_FILE], { env })
-          await runGit(['-C', clonePath, '-c', 'user.name=SafeVault', '-c', 'user.email=safevault@local.invalid', '-c', 'core.hooksPath=NUL', 'commit', '-m', await createCommitMessage(clonePath, env, head), '--', VAULT_FILE], { env })
+          await git(['-C', clonePath, 'add', '--', VAULT_FILE], { env })
+          await git(['-C', clonePath, '-c', 'user.name=SafeVault', '-c', 'user.email=safevault@local.invalid', '-c', 'core.hooksPath=NUL', 'commit', '-m', await createCommitMessage(clonePath, env, head, git), '--', VAULT_FILE], { env })
           // 普通 push 会拒绝并发产生的非快进提交；失败时保留已合并的本地数据和旧基线。
           if (pending.generation !== generation) throw new Error('同步已取消或密码库已锁定，未开始上传。')
-          await runGit(['-C', clonePath, 'push', 'origin', `HEAD:refs/heads/${branch}`], { env })
-          commit = await runGit(['-C', clonePath, 'rev-parse', 'HEAD'], { env })
+          await git(['-C', clonePath, 'push', 'origin', `HEAD:refs/heads/${branch}`], { env })
+          commit = await git(['-C', clonePath, 'rev-parse', 'HEAD'], { env })
           uploaded = true
         }
         if (pending.generation !== generation) throw new Error('密码库已锁定，请解锁后重新检查同步状态。')
-        await writeEncryptedFile(baselineFile, { remoteUrl: settings.remoteUrl, commit,
-          data: pending.mode === 'pull' ? pending.remote : merged })
-        await writeSettings({ ...settings, lastCommit: commit, lastSyncAt: new Date().toISOString() })
-      }, { headOnly: !needsUpload })
+        await runStep('更新同步基线', async () => {
+          await writeEncryptedFile(baselineFile, { remoteUrl: settings.remoteUrl, commit,
+            data: pending.mode === 'pull' ? pending.remote : merged })
+          await writeSettings({ ...settings, lastCommit: commit, lastSyncAt: new Date().toISOString() })
+        }, onProgress)
+      }, { headOnly: !needsUpload, onProgress })
       pendingSync = null
       return { success: true, data: merged, stats: result.stats, uploaded, mode: pending.mode }
     } catch (error) {
@@ -464,14 +531,7 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
           if (!(await fs.lstat(file)).isFile()) throw new Error('所选版本的密码库文件无效。')
           const envelope = JSON.parse(await fs.readFile(file, 'utf8'))
           if (!isVaultEnvelope(envelope)) throw new Error('所选版本不是有效的加密密码库。')
-          try { return normalizeData(await vault.decrypt(envelope)) } catch {
-            if (password) {
-              try { return normalizeData(await decryptVault(envelope, password)) } catch {}
-            }
-            const error = new Error('当前主密码无法解密该版本，请输入该版本使用的主密码。')
-            error.needsPassword = true
-            throw error
-          }
+          return normalizeData(await decryptSyncData(envelope, password, '所选历史版本'))
         }
         if (commit !== head) {
           // 只取所选提交并检出加密文件，恢复旧版本不会重置分支或强推远端。

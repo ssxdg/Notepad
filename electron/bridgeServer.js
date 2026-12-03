@@ -3,7 +3,7 @@ const fs = require('fs')
 const net = require('net')
 const os = require('os')
 const path = require('path')
-const { execFileSync } = require('child_process')
+const { execFileSync, execFile } = require('child_process')
 const { findCredentialsForOrigin, normalizeWebsiteOrigin } = require('./credentialMatcher')
 
 const ALLOWED_ACTIONS = new Set(['listCredentials', 'getCredential', 'reportFillResult', 'updateCredential', 'createCredential', 'listTabs', 'renameTab'])
@@ -219,27 +219,36 @@ function getCurrentUserSid() {
   return sid
 }
 
-function protectTokenForCurrentUser(token, bridgePath) {
-  const protectedToken = execFileSync(bridgePath, ['protect-token'], {
-    input: token,
-    encoding: 'utf8',
-    windowsHide: true,
-    timeout: 10_000,
-  }).trim()
+async function protectTokenForCurrentUser(token, bridgePath) {
+  // .NET 冷启动可能较慢；异步等待且显式结束标准输入，避免阻塞 Electron 主进程。
+  const output = await new Promise((resolve, reject) => {
+    const child = execFile(bridgePath, ['protect-token'], {
+      encoding: 'utf8', windowsHide: true, timeout: 30_000, maxBuffer: 64 * 1024,
+    }, (error, stdout) => {
+      if (error) return reject(new Error(error.killed || error.code === 'ETIMEDOUT'
+        ? 'Bridge 加密令牌超时（30 秒），请检查桥接程序是否被系统拦截。'
+        : 'Bridge 加密令牌失败，请检查桥接程序是否可用。'))
+      resolve(stdout)
+    })
+    child.stdin.on('error', () => {}) // 启动失败或超时由 execFile 回调统一处理，避免 EPIPE 造成崩溃。
+    child.stdin.end(token)
+  })
+  const protectedToken = output.trim()
   if (!protectedToken || !/^[A-Za-z0-9+/]+={0,2}$/.test(protectedToken)) {
     throw new Error('Bridge 返回的加密令牌无效，请更新桥接组件。')
   }
   return protectedToken
 }
 
-function writeBridgeConfig({ pipeName, sessionToken, appPath, configPath, bridgePath, protectToken = token => protectTokenForCurrentUser(token, bridgePath) }) {
+async function writeBridgeConfig({ pipeName, sessionToken, appPath, configPath, bridgePath, protectToken = token => protectTokenForCurrentUser(token, bridgePath) }) {
   // Native Bridge 使用 ProtectedData.Unprotect，必须写入原始 DPAPI 密文而非 Electron safeStorage 格式。
   const targetPath = configPath || path.join(process.env.LOCALAPPDATA || os.homedir(), 'SafeVault', 'bridge.json')
   const temporaryPath = `${targetPath}.tmp`
+  const protectedToken = await protectToken(sessionToken)
   fs.mkdirSync(path.dirname(targetPath), { recursive: true })
   fs.writeFileSync(temporaryPath, JSON.stringify({
     pipeName,
-    protectedToken: protectToken(sessionToken),
+    protectedToken,
     ...(typeof appPath === 'string' && appPath ? { appPath } : {}),
   }, null, 2), { encoding: 'utf8', mode: 0o600 })
   fs.renameSync(temporaryPath, targetPath)

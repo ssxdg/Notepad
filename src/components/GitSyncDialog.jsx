@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, ConfigProvider, Input, Modal, Pagination, Radio, Select, Space, Spin, theme as antdTheme } from 'antd'
 import ReactQuill from 'react-quill-new'
 
@@ -39,7 +39,45 @@ function ConflictItem({ item, resolution, onChange }) {
   </section>
 }
 
-function GitSyncDialog({ model, onCancel, onResolve, onPassword, onRestore, onHistorySource }) {
+// 定时刷新只作用于流程面板，避免冲突页中的富文本预览随计时反复渲染。
+function SyncProgress({ progress, message, working }) {
+  const [mountedAt] = useState(Date.now)
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!working) return undefined
+    const timer = setInterval(() => setNow(Date.now()), 500)
+    return () => clearInterval(timer)
+  }, [working])
+  const duration = milliseconds => `${Math.max(0, milliseconds / 1000).toFixed(1)} 秒`
+  const steps = progress?.steps || []
+  const active = steps.findLast(step => step.status === 'running')
+  const end = progress?.finishedAt || now
+  return <div className="sync-progress">
+    <div className="sync-progress-heading" role="status" aria-live="polite">
+      {working && <Spin size="small" />}
+      <strong>{working ? active?.label || message : '同步流程记录'}</strong>
+      <span>总用时 {duration(end - (progress?.startedAt || mountedAt))}</span>
+    </div>
+    <p className="sync-help">{working ? '等待期间可查看当前步骤；每条 Git 命令超时限制为 60 秒。' : '本次步骤与耗时保留如下，可选中复制。'}总用时包含等待确认的时间。</p>
+    <ol className="sync-progress-steps" aria-label="同步流程">
+      {steps.map(step => <li key={step.id} className={`sync-step sync-step-${step.status}`}>
+        <div className="sync-step-heading">
+          <strong>{step.label}</strong>
+          <span>{({ running: '进行中', success: '完成', error: '失败', stopped: '已停止' })[step.status]} · {duration((step.endedAt || end) - step.startedAt)}</span>
+        </div>
+        <div className="sync-step-meta">
+          <time dateTime={new Date(step.startedAt).toISOString()}>{new Date(step.startedAt).toLocaleTimeString('zh-CN')}</time>
+          {step.command && <code>{step.command}{step.pid ? ` · PID ${step.pid}` : ''}</code>}
+          {step.status === 'running' && <span>距上次反馈 {duration(now - (step.updatedAt || step.startedAt))}</span>}
+        </div>
+        {step.detail && <div className="sync-step-detail">{step.detail}</div>}
+      </li>)}
+    </ol>
+    {!steps.length && working && <p className="sync-help">{message}</p>}
+  </div>
+}
+
+function GitSyncDialog({ model, progress, onCancel, onResolve, onPassword, onRestore, onHistorySource }) {
   const [resolutions, setResolutions] = useState({})
   const [password, setPassword] = useState('')
   const [snapshotId, setSnapshotId] = useState()
@@ -57,7 +95,7 @@ function GitSyncDialog({ model, onCancel, onResolve, onPassword, onRestore, onHi
         colorBorder: color('--border'), fontFamily: '"Microsoft YaHei", sans-serif' } }
   }, [])
   const working = model.stage === 'working'
-  const passwordLabel = model.mode === 'restore' ? '版本主密码' : model.mode === 'import' ? '备份密码' : '远端主密码'
+  const passwordLabel = model.mode === 'restore' ? '版本密码或 PIN' : model.mode === 'import' ? '备份密码' : '远端密码或 PIN'
   const isGitHistory = model.historySource === 'git'
   const canRestore = isGitHistory ? /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(snapshotId || '') : Boolean(snapshotId)
   const selectedVersion = model.gitVersions?.find(item => item.commit === snapshotId)
@@ -70,31 +108,35 @@ function GitSyncDialog({ model, onCancel, onResolve, onPassword, onRestore, onHi
     setResolutions(Object.fromEntries(model.conflicts.map(item => [item.key, { choice }])))
   }
   let footer = null
+  if (model.stage === 'result') footer = <Button type="primary" onClick={onCancel}>关闭</Button>
   if (model.stage === 'conflicts') footer = <>
     <Button onClick={onCancel}>取消同步</Button>
-    <Button type="primary" disabled={unresolved > 0} onClick={() => onResolve(resolutions)}>确认合并{unresolved > 0 ? `（剩余 ${unresolved} 项）` : ''}</Button>
+    <Button type="primary" disabled={unresolved > 0} onClick={() => onResolve(resolutions)}>{model.baselineWarning ? '确认比较结果并同步' : '确认合并'}{unresolved > 0 ? `（剩余 ${unresolved} 项）` : ''}</Button>
   </>
   if (model.stage === 'password') footer = <><Button onClick={onCancel}>取消</Button><Button type="primary" disabled={!password} onClick={() => { onPassword(password); setPassword('') }}>继续</Button></>
   if (model.stage === 'history') footer = <><Button onClick={onCancel}>关闭</Button><Button danger disabled={!canRestore || model.historyLoading} onClick={() => onRestore(snapshotId, isGitHistory ? 'git' : 'local')}>确认恢复所选{isGitHistory ? '版本' : '备份'}</Button></>
   return <ConfigProvider theme={themeConfig}><Modal open title={model.stage === 'history' ? '同步备份与恢复' : '数据同步'}
     getContainer={false} width={960} centered className="git-sync-dialog" footer={footer} zIndex={2200}
     closable={!working} mask={{ closable: false }} keyboard={!working} onCancel={onCancel}>
-    {working && <div className="sync-progress" role="status" aria-live="polite"><Spin /><p>{model.message}</p><p>正在处理加密数据，请稍候。</p></div>}
+    {model.stage === 'result' && <Alert type={model.type} showIcon title={model.message} />}
+    {(working || model.stage === 'result') && <SyncProgress progress={progress} message={model.message} working={working} />}
     {model.stage === 'conflicts' && <>
-      <Alert type="warning" showIcon title={`有 ${model.conflicts.length} 项冲突需要处理`} description={`一致数据已跳过 ${model.stats?.skipped || 0} 项，单边和可安全合并的修改会自动处理。以下条目无法安全自动合并，或缺少共同基线，需要你选择。确认前不会覆盖本地数据。`} />
-      <div className="sync-conflict-actions">
+      <Alert type="warning" showIcon title={model.baselineWarning ? '同步基线需要重建' : `有 ${model.conflicts.length} 项冲突需要处理`} description={model.baselineWarning || `一致数据已跳过 ${model.stats?.skipped || 0} 项，单边和可安全合并的修改会自动处理。以下条目无法安全自动合并，或缺少共同基线，需要你选择。确认前不会覆盖本地数据。`} />
+      {model.baselineWarning && <p className="sync-help">一致数据已跳过 {model.stats?.skipped || 0} 项，新增 {model.stats?.added || 0} 项，需处理冲突 {model.conflicts.length} 项。确认后按比较结果完成同步并重新加密基线。</p>}
+      {model.conflicts.length > 0 && <div className="sync-conflict-actions">
         <Space wrap>
           <Button onClick={() => handleResolveAll('local')}>全部使用本地数据</Button>
           <Button onClick={() => handleResolveAll('remote')}>{model.mode === 'import' ? '全部使用导入数据' : '全部使用远程数据'}</Button>
         </Space>
         <Pagination size="small" current={conflictPage} pageSize={conflictPageSize} total={model.conflicts.length}
           hideOnSinglePage showSizeChanger={false} onChange={setConflictPage} />
-      </div>
-      <p className="sync-help">批量选择适用于全部冲突，可继续逐项调整；所选版本已删除的条目将按删除处理。选择后点击“确认合并”保存。</p>
+      </div>}
+      {model.conflicts.length > 0 && <p className="sync-help">批量选择适用于全部冲突，可继续逐项调整；所选版本已删除的条目将按删除处理。选择后点击确认按钮保存。</p>}
       <div className="sync-conflicts">{visibleConflicts.map(item => <ConflictItem key={item.key} item={item} resolution={resolutions[item.key]} onChange={value => setResolutions(previous => ({ ...previous, [item.key]: value }))} />)}</div>
     </>}
     {model.stage === 'password' && <>
-      <p className="sync-help">{model.message || '远端主密码与本机不同，请输入远端主密码。密码仅用于本次解密。'}</p>
+      <p className="sync-help">{model.message || '已尝试本地 PIN / 密码，请输入远端文件使用的密码或 PIN。凭据仅用于本次解密。'}</p>
+      {model.mode !== 'import' && <p className="sync-help">本地继续使用原 PIN / 密码保存；上传的新版本沿用本机加密凭据。</p>}
       <Input.Password autoFocus aria-label={passwordLabel} placeholder={`请输入${passwordLabel}`} value={password} onChange={event => setPassword(event.target.value)} onPressEnter={() => { if (password) { onPassword(password); setPassword('') } }} />
     </>}
     {model.stage === 'history' && <>

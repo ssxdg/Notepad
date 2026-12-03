@@ -82,6 +82,19 @@ function App() {
   const syncWriteBlockedRef = useRef(false)
   const syncEpochRef = useRef(0)
   const [syncDialog, setSyncDialog] = useState(null)
+  const [syncProgress, setSyncProgress] = useState(null)
+  const syncProgressIdRef = useRef(null)
+  useEffect(() => window.electronAPI?.onGitSyncProgress?.(update => {
+    // 旧请求的迟到通知不允许写入新任务；分次更新时保留 PID 等已收到的信息。
+    if (!update?.id || update.requestId !== syncProgressIdRef.current) return
+    setSyncProgress(previous => {
+      if (!previous || previous.requestId !== update.requestId) return previous
+      const exists = previous.steps.some(step => step.id === update.id)
+      const steps = exists ? previous.steps.map(step => step.id === update.id ? { ...step, ...update } : step)
+        : [...previous.steps, update].slice(-100)
+      return { ...previous, steps }
+    })
+  }), [])
   // 侧边栏收起状态只影响界面布局，不属于业务数据，保存在本地组件状态里即可避免写入用户数据文件。
   const [isSidebarCollapsed, setIsSidebarCollapsed] = useState(() => (
     typeof window !== 'undefined' ? window.innerWidth <= SIDEBAR_AUTO_COLLAPSE_WIDTH : false
@@ -134,6 +147,8 @@ function App() {
       syncEpochRef.current++
       gitSyncInFlightRef.current = false
       syncWriteBlockedRef.current = false
+      syncProgressIdRef.current = null
+      setSyncProgress(null)
       setSyncDialog(null)
       setIsSecuritySettingsOpen(false)
       setGitSyncAction(null)
@@ -736,11 +751,15 @@ function App() {
     }
   }, [data, flushScheduledSave, showInfo, showStatus])
 
-  const releaseSync = useCallback(() => {
+  const releaseSync = useCallback((resultDialog = null) => {
     gitSyncInFlightRef.current = false
     syncWriteBlockedRef.current = false
     setGitSyncAction(null)
-    setSyncDialog(null)
+    syncProgressIdRef.current = null
+    setSyncProgress(previous => previous ? { ...previous, finishedAt: Date.now(), steps: previous.steps.map(step => (
+      step.status === 'running' ? { ...step, status: 'stopped', endedAt: Date.now() } : step
+    )) } : null)
+    setSyncDialog(resultDialog)
   }, [])
 
   const applySyncedData = useCallback((savedData) => {
@@ -752,10 +771,12 @@ function App() {
     setActiveTabId(previous => savedData.tabs.some(tab => tab.id === previous) ? previous : savedData.tabs[0]?.id || null)
   }, [])
 
-  const completeSync = useCallback(async (token, resolutions = {}, epoch = syncEpochRef.current) => {
+  const completeSync = useCallback(async (token, resolutions = {}, epoch = syncEpochRef.current, confirmBaseline = false) => {
+    setGitSyncAction('sync')
     setSyncDialog({ stage: 'working', message: '正在创建加密备份、保存合并结果并完成同步...' })
+    let resultDialog
     try {
-      const result = await window.electronAPI.completeGitSync(token, resolutions)
+      const result = await window.electronAPI.completeGitSync(token, resolutions, syncProgressIdRef.current, confirmBaseline)
       if (epoch !== syncEpochRef.current) return
       applySyncedData(result.data)
       if (!result.success) throw new Error(result.error)
@@ -763,14 +784,15 @@ function App() {
       const stats = result.stats
       const time = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
       setGitSyncFeedback({ type: 'success', text: `${time} ${operation}：跳过 ${stats.skipped} 项一致数据，新增 ${stats.added} 项${result.uploaded ? '，已上传' : ''}。` })
+      resultDialog = { stage: 'result', type: 'success', message: `${operation}：跳过 ${stats.skipped} 项，新增 ${stats.added} 项${result.uploaded ? '，已上传' : ''}。` }
     } catch (error) {
       if (epoch !== syncEpochRef.current) return
       setGitSyncFeedback({ type: 'error', text: `同步未完成：${error.message}` })
-      showInfo({ type: 'error', title: '同步未完成', message: error.message, detail: '已保存的本地修改和加密备份会保留，请重新同步。' })
+      resultDialog = { stage: 'result', type: 'error', message: `同步未完成：${error.message}。已保存的本地修改和加密备份会保留。` }
     } finally {
-      if (epoch === syncEpochRef.current) releaseSync()
+      if (epoch === syncEpochRef.current) releaseSync(resultDialog)
     }
-  }, [applySyncedData, releaseSync, showInfo])
+  }, [applySyncedData, releaseSync])
 
   const runSync = useCallback(async (mode = 'sync', password) => {
     if (gitSyncInFlightRef.current) return
@@ -781,6 +803,10 @@ function App() {
     }
     gitSyncInFlightRef.current = true
     const epoch = ++syncEpochRef.current
+    const startedAt = Date.now()
+    const requestId = `sync-${startedAt}-${epoch}`
+    syncProgressIdRef.current = requestId
+    setSyncProgress({ requestId, startedAt, steps: [{ id: 'save-local', label: '保存当前本地数据', startedAt, status: 'running' }] })
     setGitSyncAction(mode)
     setStatusMsg('')
     setGitSyncFeedback({ type: 'info', text: '正在保存并比较数据...' })
@@ -788,40 +814,56 @@ function App() {
     try {
       const saved = await flushScheduledSave()
       if (saved?.success === false) throw new Error('本地数据保存失败，未开始同步。')
+      setSyncProgress(previous => previous?.requestId === requestId ? { ...previous, steps: previous.steps.map(step => step.id === 'save-local'
+        ? { ...step, status: 'success', endedAt: Date.now() } : step) } : previous)
       syncWriteBlockedRef.current = true
-      const result = await window.electronAPI.prepareGitSync({ mode, password })
+      const result = await window.electronAPI.prepareGitSync({ mode, password, requestId })
       if (epoch !== syncEpochRef.current) return
       if (result.cancelled) { releaseSync(); setGitSyncFeedback(null); return }
       if (result.needsPassword) {
+        setGitSyncAction(null)
         setSyncDialog({ stage: 'password', mode, message: result.error })
         return
       }
       if (!result.success) throw new Error(result.error)
-      if (result.conflicts.length) {
-        setGitSyncFeedback({ type: 'info', text: `待处理 ${result.conflicts.length} 项冲突。` })
+      if (result.conflicts.length || result.baselineWarning) {
+        setGitSyncAction(null)
+        setGitSyncFeedback({ type: 'info', text: result.baselineWarning ? '同步基线需重建，请确认完整比较结果。' : `待处理 ${result.conflicts.length} 项冲突。` })
         setSyncDialog({ ...result, mode, stage: 'conflicts' })
       } else await completeSync(result.token, {}, epoch)
     } catch (error) {
       if (epoch !== syncEpochRef.current) return
-      await window.electronAPI.cancelGitSync()
-      releaseSync()
-      setGitSyncFeedback({ type: 'error', text: `同步未开始：${error.message}` })
-      showInfo({ type: 'error', title: '同步未开始', message: error.message })
+      // 取消接口自身失败也必须收尾，并保留最初的同步错误，避免一直停留在处理中。
+      let cleanupError = ''
+      try { await window.electronAPI.cancelGitSync() }
+      catch (cancelError) { cleanupError = `；清理同步状态失败：${cancelError.message}` }
+      finally {
+        if (epoch === syncEpochRef.current) {
+          setGitSyncFeedback({ type: 'error', text: `同步未开始：${error.message}${cleanupError}` })
+          releaseSync({ stage: 'result', type: 'error', message: `同步未开始：${error.message}${cleanupError}` })
+        }
+      }
     }
   }, [completeSync, flushScheduledSave, releaseSync, showInfo])
 
   const cancelSync = useCallback(async () => {
-    const result = await window.electronAPI.cancelGitSync()
-    if (!result.success) return showInfo({ type: 'error', title: '取消失败', message: result.error })
+    // 历史浏览和已结束的结果没有待确认写入，直接关闭，避免后台接口阻塞。
+    if (!['history', 'result'].includes(syncDialog?.stage)) {
+      try {
+        const result = await window.electronAPI.cancelGitSync()
+        if (!result.success) return showInfo({ type: 'error', title: '取消失败', message: result.error })
+      } catch (error) { return showInfo({ type: 'error', title: '取消失败', message: error.message }) }
+    }
     syncEpochRef.current++
     releaseSync()
-    setGitSyncFeedback({ type: 'info', text: '已关闭，本地数据保持不变。' })
-  }, [releaseSync, showInfo])
+    if (syncDialog?.stage !== 'result') setGitSyncFeedback({ type: 'info', text: '已关闭，本地数据保持不变。' })
+  }, [releaseSync, showInfo, syncDialog?.stage])
 
   const showSyncHistory = useCallback(async () => {
     if (gitSyncInFlightRef.current) return
     gitSyncInFlightRef.current = true
     const epoch = ++syncEpochRef.current
+    setSyncProgress(null)
     setGitSyncAction('history')
     setSyncDialog({ stage: 'working', message: '正在读取同步备份...' })
     try {
@@ -832,6 +874,8 @@ function App() {
       if (epoch !== syncEpochRef.current) return
       if (!result.success) throw new Error(result.error)
       setSyncDialog({ stage: 'history', historySource: 'local', snapshots: result.snapshots, gitVersions: [], historyDepth: 50 })
+      // 列表加载结束即停止忙碌提示；浏览期间继续保留防重复操作和写入保护。
+      setGitSyncAction(null)
     } catch (error) {
       if (epoch !== syncEpochRef.current) return
       releaseSync()
@@ -842,6 +886,7 @@ function App() {
   const loadGitVersions = useCallback(async (source = 'git', depth = 50) => {
     const epoch = ++syncEpochRef.current
     setSyncDialog(previous => ({ ...previous, historySource: source, historyLoading: source === 'git', historyError: null }))
+    setGitSyncAction(source === 'git' ? 'history' : null)
     if (source !== 'git') return
     try {
       if (!window.electronAPI.listGitVersions) throw new Error('请完整退出并重启应用，以加载 Git 历史版本接口。')
@@ -849,14 +894,20 @@ function App() {
       if (epoch !== syncEpochRef.current) return
       if (!result.success) throw new Error(result.error)
       setSyncDialog(previous => ({ ...previous, gitVersions: result.versions, hasMore: result.hasMore, historyDepth: result.depth, historyLoading: false }))
+      setGitSyncAction(null)
     } catch (error) {
-      if (epoch === syncEpochRef.current) setSyncDialog(previous => ({ ...previous, historyLoading: false, historyError: error.message }))
+      if (epoch === syncEpochRef.current) {
+        setSyncDialog(previous => ({ ...previous, historyLoading: false, historyError: error.message }))
+        setGitSyncAction(null)
+      }
     }
   }, [])
 
   const restoreSyncSnapshot = useCallback(async (id, source = 'local', password) => {
     const epoch = syncEpochRef.current
     let waitingForPassword = false
+    setSyncProgress(null)
+    setGitSyncAction('restore')
     setSyncDialog({ stage: 'working', message: '正在备份当前数据并恢复所选版本...' })
     try {
       const result = await window.electronAPI.restoreSyncSnapshot(id, { source, password })
@@ -864,6 +915,7 @@ function App() {
       applySyncedData(result.data)
       if (result.needsPassword) {
         waitingForPassword = true
+        setGitSyncAction(null)
         setSyncDialog({ stage: 'password', mode: 'restore', restoreId: id, historySource: source, message: result.error })
         return
       }
@@ -1076,8 +1128,9 @@ function App() {
         gitSyncFeedback={gitSyncFeedback}
       />
       {syncDialog && <GitSyncDialog key={syncDialog.token || syncDialog.stage} model={syncDialog}
+        progress={syncProgress}
         onCancel={cancelSync}
-        onResolve={resolutions => completeSync(syncDialog.token, resolutions)}
+        onResolve={resolutions => completeSync(syncDialog.token, resolutions, syncEpochRef.current, Boolean(syncDialog.baselineWarning))}
         onPassword={password => {
           const mode = syncDialog.mode
           if (mode === 'restore') {
