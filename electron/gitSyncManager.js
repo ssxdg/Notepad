@@ -115,6 +115,8 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
   const baselineFile = path.join(userDataPath, 'git_sync_baseline.json')
   const snapshotsPath = path.join(userDataPath, 'sync-snapshots')
   let pendingSync = null
+  // 仅在本次等待密码期间暂存下载结果，不保存输入的密码或临时仓库。
+  let pendingPasswordSync = null
   let generation = 0
 
   async function readSettings() {
@@ -329,7 +331,9 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
     if (typeof password === 'string' && password.length > 0) {
       try { return await decryptVault(envelope, password) } catch {}
     }
-    const error = new Error(`${label}无法用本地 PIN / 密码或本次输入解密，请输入该文件使用的密码或 PIN 后重试。`)
+    const error = new Error(password
+      ? `密码或 PIN 错误，无法解密${label}，请检查后重试；文件损坏也可能导致解密失败。`
+      : `${label}无法用本地 PIN / 密码解密，请输入该文件使用的密码或 PIN。`)
     error.needsPassword = true
     throw error
   }
@@ -361,23 +365,38 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
   function cancelSync() {
     generation++
     pendingSync = null
+    pendingPasswordSync = null
     pendingPull = null
     return { success: true }
   }
 
   // 准备阶段只读取和计算，不写本地数据、不推进基线，取消冲突处理不会改变数据。
   async function prepareSync({ mode = 'sync', password, importData, onProgress } = {}) {
+    const retry = password && pendingPasswordSync?.mode === mode && pendingPasswordSync.generation === generation ? pendingPasswordSync : null
     const ticket = ++generation
     pendingSync = null
+    pendingPasswordSync = null
+    let local
+    let state
     try {
       if (!vault || !['sync', 'pull', 'push', 'import'].includes(mode)) throw new Error('同步方式无效。')
-      const local = await runStep('读取本地数据', async () => structuredClone(await vault.getData()), onProgress)
-      let state
+      local = await runStep('读取本地数据', async () => structuredClone(await vault.getData()), onProgress)
       if (mode === 'import') {
         if (!importData) throw new Error('没有可导入的数据。')
         state = { remote: { ...normalizeData(importData), syncTombstones: [] }, base: null, head: null }
       } else {
-        state = await withClone(async ({ settings, clonePath, head, base: cachedBase }) => {
+        if (retry) {
+          // 密码重试只解密同一份密文；本地或仓库配置变化后必须重新发起同步。
+          const settings = await readSettings()
+          if (settings?.remoteUrl !== retry.state.remoteUrl || !contentEqual(local, retry.local)) throw new Error('本地数据或同步配置已变化，请重新同步。')
+          state = retry.state
+          if (state.baselineWarning) {
+            // 本次输入也可能解开旧基线；恢复可用基线无需再次访问远端。
+            const baseline = await runStep('读取加密同步基线', () => readBaseline(state.remoteUrl, password), onProgress)
+            state = { ...state, base: baseline?.unavailable ? null : baseline,
+              baselineWarning: baseline?.unavailable ? state.baselineWarning : undefined }
+          }
+        } else state = await withClone(async ({ settings, clonePath, head, base: cachedBase }) => {
           const baseline = cachedBase || await runStep('读取加密同步基线', () => readBaseline(settings.remoteUrl, password), onProgress)
           const base = baseline?.unavailable ? null : baseline
           const baselineWarning = baseline?.unavailable
@@ -397,15 +416,17 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
             if (error.code !== 'ENOENT') throw error
             if (base) throw new Error('远端密码库已被删除，请核对仓库后再同步。')
           }
-          let remote = null
-          if (envelope) await runStep('解密远端数据', async () => {
-            if (!isVaultEnvelope(envelope)) throw new Error('远端不是有效的加密密码库。')
-            remote = normalizeData(await decryptSyncData(envelope, password))
-          }, onProgress)
-          if (mode === 'pull' && !remote) throw new Error('远端还没有密码库，请先上传。')
-          if (mode === 'push' && remote && base?.commit !== head) throw new Error('远端版本尚未合并，请使用“立即同步”。')
-          return { remote, base, head, remoteUrl: settings.remoteUrl, baselineWarning }
+          return { envelope, remote: null, base, head, remoteUrl: settings.remoteUrl, baselineWarning }
         }, { reuseBaseline: mode !== 'pull', onProgress, password })
+        if (mode !== 'pull' && state.base?.restorePending && state.base.commit !== state.head) {
+          throw new Error('远端在恢复后已更新，请重新选择 Git 版本恢复并检查后再上传。')
+        }
+        if (state.envelope) state.remote = await runStep('解密远端数据', async () => {
+          if (!isVaultEnvelope(state.envelope)) throw new Error('远端不是有效的加密密码库。')
+          return normalizeData(await decryptSyncData(state.envelope, password))
+        }, onProgress)
+        if (mode === 'pull' && !state.remote) throw new Error('远端还没有密码库，请先上传。')
+        if (mode === 'push' && state.remote && state.base?.commit !== state.head) throw new Error('远端版本尚未合并，请使用“立即同步”。')
       }
       if (ticket !== generation) throw new Error('同步已取消或密码库已锁定。')
       if (!contentEqual(local, await vault.getData())) throw new Error('本地数据已变化，请重新同步。')
@@ -414,9 +435,15 @@ function createGitSyncManager({ userDataPath, safeStorage, allowLocalRemote = fa
       const result = await runStep('比较本地与远端差异', () => state.base?.restorePending && mode !== 'pull' ? mergeVaultData(local, local, local)
         : mode === 'push' ? mergeVaultWriteData(local, remote, state.base?.data) : mergeVaultData(local, remote, state.base?.data), onProgress)
       const token = randomUUID()
+      // 解密成功后不再保留重试密文；完成阶段仍会检查远端提交，防止等待期间的新版本被覆盖。
+      delete state.envelope
       pendingSync = { ...state, local, mode, token, generation: ticket, remote }
       return { success: true, token, conflicts: result.conflicts, stats: result.stats, baselineWarning: state.baselineWarning }
-    } catch (error) { return { success: false, error: error.message, needsPassword: Boolean(error.needsPassword) } }
+    } catch (error) {
+      if (ticket !== generation) return { success: false, error: '同步已取消或密码库已锁定。' }
+      if (error.needsPassword && state?.envelope) pendingPasswordSync = { mode, local, state, generation: ticket }
+      return { success: false, error: error.message, needsPassword: Boolean(error.needsPassword) }
+    }
   }
 
   async function completeSync(token, resolutions = {}, onProgress, confirmBaseline = false) {

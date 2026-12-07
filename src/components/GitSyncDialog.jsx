@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, Button, ConfigProvider, Input, Modal, Pagination, Radio, Select, Space, Spin, theme as antdTheme } from 'antd'
 import ReactQuill from 'react-quill-new'
 
@@ -80,6 +80,7 @@ function SyncProgress({ progress, message, working }) {
 function GitSyncDialog({ model, progress, onCancel, onResolve, onPassword, onRestore, onHistorySource }) {
   const [resolutions, setResolutions] = useState({})
   const [password, setPassword] = useState('')
+  const passwordInputRef = useRef(null)
   const [snapshotId, setSnapshotId] = useState()
   const [conflictPage, setConflictPage] = useState(1)
   // 弹窗在当前主题节点内渲染，组件库颜色跟随已有主题变量，不引入另一套配色。
@@ -95,6 +96,11 @@ function GitSyncDialog({ model, progress, onCancel, onResolve, onPassword, onRes
         colorBorder: color('--border'), fontFamily: '"Microsoft YaHei", sans-serif' } }
   }, [])
   const working = model.stage === 'working'
+  const checkingPassword = Boolean(model.checkingPassword)
+  useEffect(() => {
+    // 错误回显后选中原输入，键盘用户可直接更正，无需重新点击输入框。
+    if (model.stage === 'password' && model.passwordError && !checkingPassword) passwordInputRef.current?.focus({ cursor: 'all' })
+  }, [model.stage, model.passwordError, checkingPassword])
   const passwordLabel = model.mode === 'restore' ? '版本密码或 PIN' : model.mode === 'import' ? '备份密码' : '远端密码或 PIN'
   const isGitHistory = model.historySource === 'git'
   const canRestore = isGitHistory ? /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(snapshotId || '') : Boolean(snapshotId)
@@ -107,17 +113,21 @@ function GitSyncDialog({ model, progress, onCancel, onResolve, onPassword, onRes
     // 批量选择覆盖全部分页，仍由“确认合并”统一提交，允许随后逐项调整。
     setResolutions(Object.fromEntries(model.conflicts.map(item => [item.key, { choice }])))
   }
+  // 按钮和回车共用入口，验证期间保留弹窗与输入，错误信息由主流程明确回显。
+  const handlePasswordSubmit = () => {
+    if (password && !checkingPassword) onPassword(password)
+  }
   let footer = null
   if (model.stage === 'result') footer = <Button type="primary" onClick={onCancel}>关闭</Button>
   if (model.stage === 'conflicts') footer = <>
     <Button onClick={onCancel}>取消同步</Button>
     <Button type="primary" disabled={unresolved > 0} onClick={() => onResolve(resolutions)}>{model.baselineWarning ? '确认比较结果并同步' : '确认合并'}{unresolved > 0 ? `（剩余 ${unresolved} 项）` : ''}</Button>
   </>
-  if (model.stage === 'password') footer = <><Button onClick={onCancel}>取消</Button><Button type="primary" disabled={!password} onClick={() => { onPassword(password); setPassword('') }}>继续</Button></>
+  if (model.stage === 'password') footer = <><Button disabled={checkingPassword} onClick={onCancel}>取消</Button><Button type="primary" loading={checkingPassword} disabled={!password || checkingPassword} onClick={handlePasswordSubmit}>{checkingPassword ? '正在验证' : '继续'}</Button></>
   if (model.stage === 'history') footer = <><Button onClick={onCancel}>关闭</Button><Button danger disabled={!canRestore || model.historyLoading} onClick={() => onRestore(snapshotId, isGitHistory ? 'git' : 'local')}>确认恢复所选{isGitHistory ? '版本' : '备份'}</Button></>
   return <ConfigProvider theme={themeConfig}><Modal open title={model.stage === 'history' ? '同步备份与恢复' : '数据同步'}
     getContainer={false} width={960} centered className="git-sync-dialog" footer={footer} zIndex={2200}
-    closable={!working} mask={{ closable: false }} keyboard={!working} onCancel={onCancel}>
+    closable={!working && !checkingPassword} mask={{ closable: false }} keyboard={!working && !checkingPassword} onCancel={onCancel}>
     {model.stage === 'result' && <Alert type={model.type} showIcon title={model.message} />}
     {(working || model.stage === 'result') && <SyncProgress progress={progress} message={model.message} working={working} />}
     {model.stage === 'conflicts' && <>
@@ -137,7 +147,10 @@ function GitSyncDialog({ model, progress, onCancel, onResolve, onPassword, onRes
     {model.stage === 'password' && <>
       <p className="sync-help">{model.message || '已尝试本地 PIN / 密码，请输入远端文件使用的密码或 PIN。凭据仅用于本次解密。'}</p>
       {model.mode !== 'import' && <p className="sync-help">本地继续使用原 PIN / 密码保存；上传的新版本沿用本机加密凭据。</p>}
-      <Input.Password autoFocus aria-label={passwordLabel} placeholder={`请输入${passwordLabel}`} value={password} onChange={event => setPassword(event.target.value)} onPressEnter={() => { if (password) { onPassword(password); setPassword('') } }} />
+      <Input.Password ref={passwordInputRef} autoFocus aria-label={passwordLabel} aria-invalid={Boolean(model.passwordError)} aria-describedby={model.passwordError ? 'sync-password-error' : undefined}
+        status={model.passwordError ? 'error' : undefined} disabled={checkingPassword} placeholder={`请输入${passwordLabel}`} value={password}
+        onChange={event => setPassword(event.target.value)} onPressEnter={handlePasswordSubmit} />
+      {model.passwordError && <div className="sync-help" id="sync-password-error" role="alert"><Alert type="error" showIcon title={model.passwordError} /></div>}
     </>}
     {model.stage === 'history' && <>
       <Alert type="warning" showIcon title="恢复会替换当前本地数据" description="恢复前会再创建一份加密备份。恢复后请先检查数据，再手动同步；上传会生成新版本，保留已有 Git 历史。" />

@@ -79,6 +79,7 @@ function App() {
   const [gitSyncAction, setGitSyncAction] = useState(null)
   const [gitSyncFeedback, setGitSyncFeedback] = useState(null)
   const gitSyncInFlightRef = useRef(false)
+  const syncPasswordPendingRef = useRef(false)
   const syncWriteBlockedRef = useRef(false)
   const syncEpochRef = useRef(0)
   const [syncDialog, setSyncDialog] = useState(null)
@@ -753,6 +754,7 @@ function App() {
 
   const releaseSync = useCallback((resultDialog = null) => {
     gitSyncInFlightRef.current = false
+    syncPasswordPendingRef.current = false
     syncWriteBlockedRef.current = false
     setGitSyncAction(null)
     syncProgressIdRef.current = null
@@ -794,35 +796,48 @@ function App() {
     }
   }, [applySyncedData, releaseSync])
 
-  const runSync = useCallback(async (mode = 'sync', password) => {
-    if (gitSyncInFlightRef.current) return
+  const runSync = useCallback(async (mode = 'sync', password, isPasswordRetry = false) => {
+    if (gitSyncInFlightRef.current && !(isPasswordRetry && syncPasswordPendingRef.current)) return
     if (!window.electronAPI?.prepareGitSync) {
       const saved = await flushScheduledSave()
       if (saved?.success !== false) showInfo({ type: 'warning', title: '需要重启 Electron', message: '当前修改已保存。请从托盘完整退出后重新启动，以加载新版同步接口。' })
       return
     }
     gitSyncInFlightRef.current = true
-    const epoch = ++syncEpochRef.current
+    // 重试沿用本次任务与保存保护；同步标志立即收回，防止回车或连点重复提交。
+    syncPasswordPendingRef.current = false
+    const epoch = isPasswordRetry ? syncEpochRef.current : ++syncEpochRef.current
     const startedAt = Date.now()
-    const requestId = `sync-${startedAt}-${epoch}`
+    const requestId = isPasswordRetry ? syncProgressIdRef.current : `sync-${startedAt}-${epoch}`
     syncProgressIdRef.current = requestId
-    setSyncProgress({ requestId, startedAt, steps: [{ id: 'save-local', label: '保存当前本地数据', startedAt, status: 'running' }] })
     setGitSyncAction(mode)
     setStatusMsg('')
-    setGitSyncFeedback({ type: 'info', text: '正在保存并比较数据...' })
-    setSyncDialog({ stage: 'working', message: mode === 'import' ? '正在读取备份并比较数据...' : '正在连接 Git 仓库并比较数据...' })
+    if (isPasswordRetry) {
+      setSyncDialog(previous => ({ ...previous, checkingPassword: true, passwordError: null }))
+      setGitSyncFeedback({ type: 'info', text: '正在验证密码并解密数据...' })
+    } else {
+      setSyncProgress({ requestId, startedAt, steps: [{ id: 'save-local', label: '保存当前本地数据', startedAt, status: 'running' }] })
+      setGitSyncFeedback({ type: 'info', text: '正在保存并比较数据...' })
+      setSyncDialog({ stage: 'working', message: mode === 'import' ? '正在读取备份并比较数据...' : '正在连接 Git 仓库并比较数据...' })
+    }
     try {
-      const saved = await flushScheduledSave()
-      if (saved?.success === false) throw new Error('本地数据保存失败，未开始同步。')
-      setSyncProgress(previous => previous?.requestId === requestId ? { ...previous, steps: previous.steps.map(step => step.id === 'save-local'
-        ? { ...step, status: 'success', endedAt: Date.now() } : step) } : previous)
+      if (!isPasswordRetry) {
+        const saved = await flushScheduledSave()
+        if (saved?.success === false) throw new Error('本地数据保存失败，未开始同步。')
+        setSyncProgress(previous => previous?.requestId === requestId ? { ...previous, steps: previous.steps.map(step => step.id === 'save-local'
+          ? { ...step, status: 'success', endedAt: Date.now() } : step) } : previous)
+      }
       syncWriteBlockedRef.current = true
       const result = await window.electronAPI.prepareGitSync({ mode, password, requestId })
       if (epoch !== syncEpochRef.current) return
       if (result.cancelled) { releaseSync(); setGitSyncFeedback(null); return }
       if (result.needsPassword) {
+        syncPasswordPendingRef.current = true
         setGitSyncAction(null)
-        setSyncDialog({ stage: 'password', mode, message: result.error })
+        const passwordError = password ? (mode === 'import' ? '备份密码错误或文件已损坏，请检查后重试。' : result.error) : null
+        setGitSyncFeedback({ type: passwordError ? 'error' : 'info', text: passwordError || '等待输入文件使用的密码或 PIN。' })
+        setSyncDialog({ stage: 'password', mode, passwordError,
+          message: mode === 'import' ? '请输入该备份使用的密码。' : '已下载远端加密数据，请输入该文件使用的密码或 PIN。' })
         return
       }
       if (!result.success) throw new Error(result.error)
@@ -1137,9 +1152,7 @@ function App() {
             restoreSyncSnapshot(syncDialog.restoreId, syncDialog.historySource, password)
             return
           }
-          gitSyncInFlightRef.current = false
-          syncWriteBlockedRef.current = false
-          runSync(mode, password)
+          runSync(mode, password, true)
         }}
         onRestore={restoreSyncSnapshot}
         onHistorySource={loadGitVersions}
